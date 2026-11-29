@@ -27,9 +27,13 @@ config_fragments = [
   "os:configs/ipados.config"
 ]
 
+# The OS profile series is intentionally dropped: its zzz-boot-progress.patch
+# depends on the sheng (SM8550) XNU_SHENG_PMGR context and cannot apply to the
+# Unisoc kernel (same reason woshi drops it). The SoC-independent XnuPrelink
+# patches the OS series carried are applied through the XnuPrelink component
+# (listed in [components.include]).
 patch_series = [
   "soc:patches/xnu/series",
-  "os:patches/xnu/series",
   "device:patches/xnu/series"
 ]
 
