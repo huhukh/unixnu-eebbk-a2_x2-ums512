@@ -33,6 +33,7 @@ config_fragments = [
 # patches the OS series carried are applied through the XnuPrelink component
 # (listed in [components.include]).
 patch_series = [
+  "arch:patches/xnu/series",
   "soc:patches/xnu/series",
   "device:patches/xnu/series"
 ]
