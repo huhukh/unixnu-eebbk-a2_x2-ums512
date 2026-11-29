@@ -73,19 +73,18 @@ jobs:
       - name: Clone UniXNU core
         run: |
           set -eux
-          git clone -q --depth 1 --recurse-submodules --shallow-submodules https://github.com/UniXNU/UniXNU.git UniXNU
+          # Pin the core snapshot contemporaneous with the qualified SdhciBlock
+          # prelink build (same pin woshi uses on main).  A moving `main` pulled
+          # a zzz-boot-progress.patch that no longer applies cleanly to the
+          # xnu-10063.141.1 revision the ipados-17.7.11 profile pins.
+          git init -q UniXNU
+          git -C UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C UniXNU fetch -q --depth 1 origin d8210e089792946841ca23a8ff39f3b3641b002f
+          git -C UniXNU checkout -q --detach FETCH_HEAD
+          git -C UniXNU rev-parse HEAD
           test -f UniXNU/scripts/unixnu/cli.py
           test -f UniXNU/package/UniXNUPkg/Application/UniXNU/UniXNU.inf
           du -sh UniXNU
-
-      - name: Install iOS 16.5 OS profile
-        # The checkout is upstream UniXNU: it has no device OS profiles. The
-        # Linux workflow does this in its own step; without it `unixnu
-        # defconfig` cannot resolve ios-16.5-20F66/profile.toml (build #1 R22).
-        run: |
-          set -eux
-          bash device/scripts/install-os-profile.sh UniXNU
-          test -f UniXNU/profiles/os/ios-16.5-20F66/profile.toml
 
       - uses: actions/setup-python@v5
         with:
