@@ -82,6 +82,11 @@ jobs:
           git -C UniXNU fetch -q --depth 1 origin d8210e089792946841ca23a8ff39f3b3641b002f
           git -C UniXNU checkout -q --detach FETCH_HEAD
           git -C UniXNU rev-parse HEAD
+          # XnuPrelink is a submodule; the ipados-17.7.11 OS series references
+          # kits/XnuPrelink/patches/xnu-10063.141.1-security-init.patch, so it
+          # must be checked out (the shallow pin records commit 440589b0c3).
+          git -C UniXNU submodule update --init --depth 1 kits/XnuPrelink
+          test -f UniXNU/kits/XnuPrelink/patches/xnu-10063.141.1-security-init.patch
           test -f UniXNU/scripts/unixnu/cli.py
           test -f UniXNU/package/UniXNUPkg/Application/UniXNU/UniXNU.inf
           du -sh UniXNU
