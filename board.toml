@@ -5,7 +5,7 @@ schema_version = 2
 name = "realme-c21y-rmx3261"
 soc = "UMS512"
 soc_source = "ums512"
-os_profile = "ipados-17.7.11-21H461"
+os_profile = "ios-16.5-20F66"
 kit = "realme-c21y-rmx3261"
 description = "Realme C21Y RMX3261 (S19610AA1, Unisoc T610)"
 
@@ -18,8 +18,7 @@ include = [
   "ArmCpu",
   "SoftwareAES",
   "XnuPrelink",
-  "DarwinBoot",
-  "SdhciBlock"
+  "DarwinBoot"
 ]
 
 [kernel]
@@ -28,7 +27,7 @@ defconfig = "realme-c21y-rmx3261_defconfig"
 config_fragments = [
   "arch:configs/common.config",
   "soc:configs/ums512.config",
-  "os:configs/ipados.config"
+  "os:configs/ios.config"
 ]
 
 patch_series = [
@@ -43,7 +42,6 @@ archives = [
   "component:ArmDTPlatform",
   "component:ArmCpu",
   "component:SoftwareAES",
-  "component:SdhciBlock",
   "build-software-aes-bindings.py",
   # MockFS is an offline test-root fixture, not required for the native C21Y kernel.
   "build-libpthread-kernel.py"
@@ -98,12 +96,11 @@ cpu_regs = "0,0x100,0x200,0x300,0x400,0x500,0x600,0x700"
 # scripts/unixnu/devicetree.py:313 does int(options['chip_id'], 16) whenever a
 # unique chip ID is passed, so the key is mandatory here; without it the ADT
 # generation dies with KeyError. The value is the one the selected OS profile
-# already declares (profiles/os/ipados-17.7.11-21H461/profile.toml: [ipsw]
-# chip_id = 32785 = 0x8011, the j120ap / iPad7,1 identity the 17.7.11 kernelcache
-# is prelinked against). It is an OS-identity value, NOT a Unisoc hardware ID:
-# no vendor source documents a UMS512 "chip-id" DT property, so inventing one
-# would be unfounded.
-chip_id = "0x8011"
+# already declares (os-profiles/ios-16.5-20F66/profile.toml: [ipsw] chip_id =
+# 32789 = 0x8015, the D22AP identity of the iPhone10,3 kernel we boot). It is
+# an OS-identity value, NOT a Unisoc hardware ID: no vendor source documents a
+# UMS512 "chip-id" DT property, so inventing one would be unfounded.
+chip_id = "0x8015"
 
 [kernel.prelink]
 # `unixnu build kernel --skip-prelink` still calls kernel.prelink(), which reads
