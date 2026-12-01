@@ -35,9 +35,12 @@ config_fragments = [
 # Unisoc kernel (same reason woshi drops it). The SoC-independent XnuPrelink
 # patches the OS series carried are applied through the XnuPrelink component
 # (listed in [components.include]).
+# The iOS 16.5 board selects the profile's xnu-8796 series instead of
+# arch:patches/xnu/series, which is written for xnu-10063 and no longer
+# applies to the pinned 8796 source (e.g. apple-only-cpu-tunables.patch).
 patch_series = [
-  "arch:patches/xnu/series",
   "soc:patches/xnu/series",
+  "os:patches/xnu/series",
   "device:patches/xnu/series"
 ]
 
