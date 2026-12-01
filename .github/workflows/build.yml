@@ -253,7 +253,7 @@ jobs:
         with:
           name: realme-c21y-build-check
           path: |
-            build/
+            out/
             out/**/kernel/kernel.macho
             out/**/payload/payload.img
             out/**/payload/payload.json
