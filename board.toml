@@ -12,6 +12,8 @@ description = "Realme C21Y RMX3261 (S19610AA1, Unisoc T610)"
 [components]
 # Force-load libSdhciBlock.a at end of LD_KERNEL_ARCHIVES
 # so the IOStorageFamily dispatch table contains NativeSdhciBlock.
+# TODO: add mobile display, GPU and trust-cache components when C21Y-specific
+# implementations are verified.  For now these are disabled.
 include = [
   "ArmDTPlatform",
   "ArmCpu",
@@ -53,7 +55,8 @@ archives = [
   "component:SdhciBlock",
   "build-software-aes-bindings.py",
   "build-mockfs-fixture.py",
-  "build-libpthread-kernel.py"
+  "build-libpthread-kernel.py",
+  "build-native-gpu-broker.py"   # placeholder: will be filled once SiP firmware provides OpenGL|Metal bridge
 ]
 
 [device_tree]
