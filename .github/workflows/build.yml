@@ -126,6 +126,43 @@ jobs:
           bash "$GITHUB_WORKSPACE/scripts/install-os-profile.sh" "$GITHUB_WORKSPACE/$UNIXNU_DIR"
           test -f "$UNIXNU_DIR/profiles/os/ios-16.5-20F66/profile.toml"
 
+
+      - name: Install board components into the UniXNU checkout
+        # The checkout above is upstream UniXNU, so the device-owned pieces have
+        # to be injected before defconfig:
+        #   * the SdhciBlock catalog entry (device/components/SdhciBlock.toml);
+        #   * the ADT AAPL,phandle fix: upstream devicetree.py still emits a
+        #     plain 'phandle', which XNU's IODTGetInterruptController cannot
+        #     resolve (gIODTPHandleKey == 'AAPL,phandle'), so interrupt mapping
+        #     would assert on the device tree the payload carries.
+        # The driver itself is a plain IOService for now, so it needs no
+        # IOStorageFamily include; milestone 2 (IOBlockStorageDevice) also needs
+        # the storage ABI bindings from the qualified original kernelcache.
+        run: |
+          set -eux
+          printf '
+' >> UniXNU/components.toml
+          cat device/components/SdhciBlock.toml >> UniXNU/components.toml
+          python3 - <<'PY'
+          from pathlib import Path
+          import tomllib
+
+          tomllib.loads(Path('UniXNU/components.toml').read_text())
+
+          tree = Path('UniXNU/scripts/unixnu/devicetree.py')
+          text = tree.read_text()
+          anchor = "            properties.append((key, struct.pack('<I', entry.scalar(key))))"
+          patched = ("            name = 'AAPL,phandle' if key == 'phandle' else key
+"
+                     "            properties.append((name, struct.pack('<I', entry.scalar(key))))")
+          if anchor in text:
+              tree.write_text(text.replace(anchor, patched, 1))
+          elif 'AAPL,phandle' not in text:
+              raise SystemExit('devicetree.py: phandle anchor not found')
+          print('board components installed')
+          PY
+          git -C UniXNU status --short
+
       - name: Resolve C21Y defconfig
         run: |
           set -eux
