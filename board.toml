@@ -10,15 +10,15 @@ kit = "realme-c21y-rmx3261"
 description = "Realme C21Y RMX3261 (S19610AA1, Unisoc T610)"
 
 [components]
-# Force-load libSdhciBlock.a at end of LD_KERNEL_ARCHIVES
-# so the IOStorageFamily dispatch table contains NativeSdhciBlock.
+# Minimal first-bring-up configuration.
+# Storage, display, and GPU are not enabled until their
+# C21Y-specific implementations are verified.
 include = [
   "ArmDTPlatform",
   "ArmCpu",
   "SoftwareAES",
   "XnuPrelink",
-  "DarwinBoot",
-  "SdhciBlock"
+  "DarwinBoot"
 ]
 
 [kernel]
@@ -30,14 +30,9 @@ config_fragments = [
   "os:configs/ios.config"
 ]
 
-# The OS profile series is intentionally dropped: its zzz-boot-progress.patch
-# depends on the sheng (SM8550) XNU_SHENG_PMGR context and cannot apply to the
-# Unisoc kernel (same reason woshi drops it). The SoC-independent XnuPrelink
-# patches the OS series carried are applied through the XnuPrelink component
-# (listed in [components.include]).
 patch_series = [
-  "arch:patches/xnu/series",
   "soc:patches/xnu/series",
+  "os:patches/xnu/series",
   "device:patches/xnu/series"
 ]
 
@@ -47,9 +42,8 @@ archives = [
   "component:ArmDTPlatform",
   "component:ArmCpu",
   "component:SoftwareAES",
-  "component:SdhciBlock",
   "build-software-aes-bindings.py",
-  "build-mockfs-fixture.py",
+  # MockFS is an offline test-root fixture, not required for the native C21Y kernel.
   "build-libpthread-kernel.py"
 ]
 
