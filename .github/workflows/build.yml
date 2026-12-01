@@ -143,7 +143,7 @@ jobs:
           printf '
 ' >> UniXNU/components.toml
           cat device/components/SdhciBlock.toml >> UniXNU/components.toml
-          python3 - <<'PY'
+          python3 <<'PY'
           from pathlib import Path
           import tomllib
 
@@ -160,7 +160,7 @@ jobs:
           elif 'AAPL,phandle' not in text:
               raise SystemExit('devicetree.py: phandle anchor not found')
           print('board components installed')
-          PY
+PY
           git -C UniXNU status --short
 
       - name: Resolve C21Y defconfig
