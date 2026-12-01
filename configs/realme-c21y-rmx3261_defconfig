@@ -1,7 +1,9 @@
 
 # Realme C21Y RMX3261 (Unisoc T610 / UMS512)
 # Experimental first-bring-up kernel configuration.
-#
+# Native SdhciBlock (eMMC) is force-loaded below; display, GPU and
+# trust-cache paths remain disabled until verified on hardware.
+
 # Based on the UniXNU ARM device-tree platform configuration.
 # Native SdhciBlock (eMMC) is force-loaded below; display, GPU and
 # trust-cache paths remain disabled until verified on hardware.
@@ -19,4 +21,6 @@ CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
 CONFIG_XNU_NATIVE_TRUST_CACHE=0
 CONFIG_XNU_NATIVE_UFS=n
 CONFIG_XNU_NATIVE_MOBILE_DISPLAY=n
+# TODO: enable once C21Y-specific mobile display driver is verified.
 CONFIG_XNU_NATIVE_ADRENO=n
+# TODO: enable once C21Y-specific GPU driver (PowerVR GE8300) is verified.
