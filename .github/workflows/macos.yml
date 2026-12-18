@@ -255,19 +255,89 @@ jobs:
           python3 "$GITHUB_WORKSPACE/device/scripts/check-sdhci-bindings.py" "$KERNEL" \
             "$GITHUB_WORKSPACE/device/drivers/SdhciBlock/storage-bindings.json"
 
-      - name: Require relocation and ABI validation
+      - name: Verify static pointer fixups and require relocation and ABI qualification
         working-directory: UniXNU
         run: |
           set -euxo pipefail
-          python3 - <<'PY'
+          WORK=out/realme-c21y-rmx3261/ios-16.5-20F66/realme-c21y-rmx3261
+          NATIVE="$WORK/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped"
+          python3 - "$WORK/kernel/kernel.macho" "$NATIVE" out/ipsw/20F66/kernelcache.decompressed "$GITHUB_WORKSPACE/device/board.toml" "$WORK/tree/kits/XnuPrelink" <<'PY'
+          #!/usr/bin/env python3
+          """Verify the static fixups in a C21Y ARM64 prelink candidate."""
+
+          import argparse
+          from collections import Counter
+          from hashlib import sha256
           import json
           from pathlib import Path
-          report, = Path('out').glob('*/*/*/kernel/kernel.json')
-          data = json.loads(report.read_text())
-          keys = ('instruction_relocation_complete', 'abi_qualified', 'loadable')
-          print({key: data.get(key) for key in keys})
-          if not all(data.get(key) is True for key in keys):
-              raise SystemExit('Full prelink candidate did not pass relocation and ABI validation')
+          import struct
+          import sys
+          import tomllib
+
+
+          def check_candidate(candidate, native, original, report, roots, prelink):
+              inputs = {
+                  "candidate_sha256": candidate,
+                  "native_sha256": native,
+                  "original_sha256": original,
+              }
+              for digest_key, image in inputs.items():
+                  if sha256(image).hexdigest() != report[digest_key]:
+                      raise ValueError(f"{digest_key} does not match the prelink report")
+
+              plan = prelink.plan(native, original, roots, report["slide"], report["page_size"])
+              if not plan["bindings"] or report["bindings"] != plan["bindings"]:
+                  raise ValueError("Reported fixups differ from the plan derived from the original cache")
+
+              segments = prelink.macho(candidate)["segments"]
+              sites = set()
+              counts = Counter()
+              for binding in plan["bindings"]:
+                  site = binding["new_site"]
+                  target = binding["new_target"]
+                  if site in sites:
+                      raise ValueError(f"Duplicate candidate fixup at {site:#x}")
+                  sites.add(site)
+                  offset = prelink.backed_offset(segments, site, 8, len(candidate))
+                  actual, = struct.unpack_from("<Q", candidate, offset)
+                  if actual != target:
+                      raise ValueError(f"Fixup at {site:#x} contains {actual:#x}, expected {target:#x}")
+                  if not any(segment["va"] <= target < segment["va"] + segment["size"]
+                             for segment in segments):
+                      raise ValueError(f"Fixup at {site:#x} points outside candidate segments")
+                  counts[binding["kind"]] += 1
+              return counts
+
+
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              for name in ("candidate", "native", "original", "board", "kit"):
+                  parser.add_argument(name, type=Path)
+              args = parser.parse_args()
+              sys.path.insert(0, str(args.kit.resolve()))
+              import native_prelink
+
+              spec = tomllib.loads(args.board.read_text(encoding="utf-8"))["kernel"]["prelink"]
+              report = json.loads(args.candidate.with_suffix(".json").read_text(encoding="utf-8"))
+              original = args.original.read_bytes()
+              if sha256(original).hexdigest() != spec["kernelcache_sha256"]:
+                  raise ValueError("Original kernelcache does not match the C21Y pin")
+              if report["slide"] != int(spec["slide"], 0) or report["page_size"] != 4096:
+                  raise ValueError("Candidate does not match the configured C21Y slide and page size")
+              counts = check_candidate(
+                  args.candidate.read_bytes(), args.native.read_bytes(), original,
+                  report, spec["roots"], native_prelink,
+              )
+              print(f"Static pointer fixups verified: {sum(counts.values())} ({dict(counts)})")
+              blockers = [key for key in ("instruction_relocation_complete", "abi_qualified", "loadable")
+                          if report.get(key) is not True]
+              if blockers:
+                  raise SystemExit("Static pointer verification passed; release qualification is missing: "
+                                   + ", ".join(blockers))
+
+
+          if __name__ == "__main__":
+              main()
           PY
 
       - name: Apply BBK A2 bring-up kernel patches
