@@ -61,7 +61,7 @@ defaults:
 jobs:
   kernel:
     name: XNU kernel + payload
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 360
     env:
       UNIXNU_IPSW: ${{ inputs.ipsw_url }}
