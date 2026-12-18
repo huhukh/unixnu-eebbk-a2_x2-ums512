@@ -359,6 +359,62 @@ jobs:
               print(f"Linked storage ABI symbols verified: {len(expected)}")
 
 
+          def audit_call_boundaries(candidate, original, report, prelink, emit):
+              """Record statically provable call and adjacent ADRP/ADD constraints."""
+              source = prelink.macho(original)["segments"]
+              destination = prelink.macho(candidate)["segments"]
+              info, = (segment for segment in source if segment["name"] == "__PRELINK_INFO")
+              offset = prelink.backed_offset(source, info["va"], info["filesize"], len(original))
+              entries = prelink.unserialize_xml(original[offset:offset + info["filesize"]])["_PrelinkInfoDictionary"]
+              selected = set(report["components"])
+              slide = report["slide"]
+              code_ranges = []
+              for entry in entries:
+                  name = entry["CFBundleIdentifier"]
+                  if name not in selected:
+                      continue
+                  header = prelink.backed_offset(source, entry["_PrelinkExecutableLoadAddr"], 32, len(original))
+                  for segment in prelink.macho(original, header)["segments"]:
+                      if segment["name"] == "__TEXT_EXEC" and segment["filesize"]:
+                          code_ranges.append((name, segment["va"], segment["filesize"]))
+
+              counts = Counter()
+              for name, address, size in code_ranges:
+                  offset = prelink.backed_offset(destination, address + slide, size, len(candidate))
+                  blob = candidate[offset:offset + size]
+                  literals = [(r["va"], r["va"] + r["size"]) for r in report["known_inline_data"]
+                              if r["module"] == name]
+                  for index in range(0, size - 3, 4):
+                      pc = address + index
+                      if any(start <= pc < end for start, end in literals):
+                          continue
+                      word, = struct.unpack_from("<I", blob, index)
+                      if word & 0xfc000000 == 0x94000000:
+                          target, _ = emit.pc_relative_target(word, pc + slide)
+                          if any(start + slide <= target < start + slide + length
+                                 for _, start, length in code_ranges):
+                              counts["direct_call_into_selected_code"] += 1
+                          else:
+                              counts["direct_call_outside_known_code"] += 1
+                      elif word & 0xfffffc1f == 0xd63f0000:
+                          counts["indirect_call_requires_target_analysis"] += 1
+                      elif word & 0x9f000000 == 0x90000000:
+                          if index + 8 > size or any(start <= pc + 4 < end for start, end in literals):
+                              counts["adrp_requires_dataflow"] += 1
+                              continue
+                          add, = struct.unpack_from("<I", blob, index + 4)
+                          destination_register = word & 31
+                          if add & 0xffc00000 != 0x91000000 or destination_register == 31 or (add >> 5) & 31 != destination_register:
+                              counts["adrp_requires_dataflow"] += 1
+                              continue
+                          page, _ = emit.pc_relative_target(word, pc + slide)
+                          target = page + ((add >> 10) & 4095)
+                          key = ("adjacent_adrp_add_mapped" if any(s["va"] <= target < s["va"] + s["size"]
+                                                                for s in destination) else "adjacent_adrp_add_unmapped")
+                          counts[key] += 1
+              return counts
+
+
           def main():
               parser = argparse.ArgumentParser(description=__doc__)
               for name in ("candidate", "native", "original", "board", "kit", "bindings"):
@@ -381,6 +437,7 @@ jobs:
                   report, spec["roots"], native_prelink,
               )
               print(f"Static pointer fixups verified: {sum(counts.values())} ({dict(counts)})")
+              print(f"Call and register audit: {dict(audit_call_boundaries(candidate, original, report, native_prelink, emit_prelink))}", flush=True)
               bindings = json.loads(args.bindings.read_text(encoding="utf-8"))
               verify_code_and_storage(candidate, original, report, bindings, native_prelink, emit_prelink)
               blockers = [key for key in ("instruction_relocation_complete", "abi_qualified", "loadable")
