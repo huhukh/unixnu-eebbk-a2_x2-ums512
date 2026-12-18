@@ -189,7 +189,9 @@ jobs:
         run: |
           set -eux
           export HOMEBREW_NO_AUTO_UPDATE=1
-          command -v mformat || brew install mtools
+          if [[ '${{ inputs.steps }}' == *payload* ]]; then
+            command -v mformat || brew install mtools
+          fi
           command -v dtc || brew install dtc
           command -v unifdef || brew install unifdef
           LLVM_BIN="$(brew --prefix llvm@20)/bin"
