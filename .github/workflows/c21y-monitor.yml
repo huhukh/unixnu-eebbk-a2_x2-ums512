@@ -22,10 +22,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           BRANCH: port/realme-c21y-rmx3261
-          BUILD_WORKFLOW_ID: '421430805'
+          BUILD_WORKFLOW: build.yml
         run: |
           set -euo pipefail
-          api="https://api.github.com/repos/${REPOSITORY}/actions/workflows/${BUILD_WORKFLOW_ID}/runs?branch=${BRANCH}&per_page=1"
+          api="https://api.github.com/repos/${REPOSITORY}/actions/workflows/${BUILD_WORKFLOW}/runs?branch=${BRANCH}&per_page=1"
           response="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "${api}")"
           run_id="$(jq -r '.workflow_runs[0].id // empty' <<< "${response}")"
           status="$(jq -r '.workflow_runs[0].status // "not_found"' <<< "${response}")"
