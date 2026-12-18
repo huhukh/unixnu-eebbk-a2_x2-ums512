@@ -184,11 +184,15 @@ jobs:
       - name: Install host tools
         run: |
           set -eux
-          brew install llvm lld mtools dtc
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          command -v mformat || brew install mtools
+          command -v dtc || brew install dtc
           command -v unifdef || brew install unifdef
-          export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
-          clang --version | head -n 1
-          ld.lld --version | head -n 1
+          LLVM_BIN="$(brew --prefix llvm@20)/bin"
+          test -x "$LLVM_BIN/clang"
+          echo "$LLVM_BIN" >> "$GITHUB_PATH"
+          "$LLVM_BIN/clang" --version | head -n 1
+          xcrun --find ld
           mformat --version 2>/dev/null | head -n 1 || true
           dtc --version
 
