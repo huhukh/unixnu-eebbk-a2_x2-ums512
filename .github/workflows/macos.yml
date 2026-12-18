@@ -396,7 +396,25 @@ jobs:
               main()
           PY
 
+      - name: Require qualification before packaging a C21Y test image
+        if: github.ref_name == 'ci/c21y-20f66-prelink'
+        working-directory: UniXNU
+        run: |
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          kernel, = Path('out').glob('*/*/*/kernel/kernel.macho')
+          report = json.loads(kernel.with_suffix('.json').read_text())
+          if hashlib.sha256(kernel.read_bytes()).hexdigest() != report.get('candidate_sha256'):
+              raise SystemExit('Packaging blocked: kernel has changed since prelink validation')
+          missing = [k for k in ('instruction_relocation_complete', 'abi_qualified', 'loadable')
+                     if report.get(k) is not True]
+          if missing:
+              raise SystemExit('Packaging blocked: ' + ', '.join(missing))
+          PY
+
       - name: Apply BBK A2 bring-up kernel patches
+        if: github.ref_name != 'ci/c21y-20f66-prelink'
         working-directory: UniXNU
         run: |
           set -euxo pipefail
