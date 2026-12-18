@@ -60,12 +60,14 @@ def main():
     differences = [(index, want, got) for index, (want, got) in enumerate(zip(wanted, actual))
                    if want != got]
     if differences:
-        for index, want, got in differences[:20]:
+        for index, want, got in differences:
             print(f"slot {index}: table {want:#x} != kernel {got:#x}", file=sys.stderr)
         raise SystemExit(
             f"the IOStorageFamily binding table is stale ({len(differences)}/{SLOTS} slots); "
             "re-derive drivers/SdhciBlock/storage-bindings.json from a kernel that contains "
             "the current driver (build/rerive-sdhciblock-bindings.py)")
+    import hashlib
+    print(f"Candidate SHA-256: {hashlib.sha256(data).hexdigest()}")
     print(f"PASS: the binding table matches the kernel's dispatch table ({SLOTS}/{SLOTS} slots)")
 
 
