@@ -378,6 +378,7 @@ jobs:
                       if segment["name"] == "__TEXT_EXEC" and segment["filesize"]:
                           code_ranges.append((name, segment["va"], segment["filesize"]))
 
+              fixups = {binding["new_site"]: binding["new_target"] for binding in report["bindings"]}
               counts = Counter()
               for name, address, size in code_ranges:
                   offset = prelink.backed_offset(destination, address + slide, size, len(candidate))
@@ -398,6 +399,29 @@ jobs:
                               counts["direct_call_outside_known_code"] += 1
                       elif word & 0xfffffc1f == 0xd63f0000:
                           counts["indirect_call_requires_target_analysis"] += 1
+                          if index >= 4:
+                              previous, = struct.unpack_from("<I", blob, index - 4)
+                              if previous & 0xffc00000 == 0xf9400000 and previous & 31 == (word >> 5) & 31:
+                                  counts["indirect_call_immediately_loads_target"] += 1
+                          if index < 8 or any(start < pc and pc - 8 < end for start, end in literals):
+                              continue
+                          adrp, ldr = struct.unpack_from("<II", blob, index - 8)
+                          base = adrp & 31
+                          target_register = (word >> 5) & 31
+                          if (adrp & 0x9f000000 != 0x90000000 or ldr & 0xffc00000 != 0xf9400000
+                                  or base == 31 or target_register == 31 or (ldr >> 5) & 31 != base
+                                  or ldr & 31 != target_register):
+                              continue
+                          page, _ = emit.pc_relative_target(adrp, pc + slide - 8)
+                          slot = page + ((ldr >> 10) & 4095) * 8
+                          target = fixups.get(slot)
+                          if target is None:
+                              continue
+                          if any(start + slide <= target < start + slide + length
+                                 for _, start, length in code_ranges):
+                              counts["indirect_fallthrough_target_in_selected_code"] += 1
+                          else:
+                              counts["indirect_fallthrough_target_outside_selected_code"] += 1
                       elif word & 0x9f000000 == 0x90000000:
                           if index + 8 > size or any(start <= pc + 4 < end for start, end in literals):
                               counts["adrp_requires_dataflow"] += 1
@@ -405,6 +429,12 @@ jobs:
                           add, = struct.unpack_from("<I", blob, index + 4)
                           destination_register = word & 31
                           if add & 0xffc00000 != 0x91000000 or destination_register == 31 or (add >> 5) & 31 != destination_register:
+                              if add & 0xffc00000 == 0xf9400000 and (add >> 5) & 31 == destination_register and destination_register != 31:
+                                  page, _ = emit.pc_relative_target(word, pc + slide)
+                                  address_loaded = page + ((add >> 10) & 4095) * 8
+                                  if any(seg["va"] <= address_loaded <= seg["va"] + seg["size"] - 8 for seg in destination):
+                                      counts["adjacent_adrp_ldr_mapped"] += 1
+                                      continue
                               counts["adrp_requires_dataflow"] += 1
                               continue
                           page, _ = emit.pc_relative_target(word, pc + slide)
