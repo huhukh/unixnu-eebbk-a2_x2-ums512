@@ -11,6 +11,8 @@ name: macOS kernel + payload
 # artifact (your call: it contains Apple kernel/kernelcache-derived bytes).
 
 on:
+  push:
+    branches: [ci/c21y-20f66-prelink]
   workflow_dispatch:
     inputs:
       steps:
@@ -59,7 +61,7 @@ defaults:
 jobs:
   kernel:
     name: XNU kernel + payload
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 360
     env:
       UNIXNU_IPSW: ${{ inputs.ipsw_url }}
@@ -158,7 +160,7 @@ jobs:
       - name: Select Xcode
         run: |
           set -eux
-          preferred="/Applications/Xcode_${{ inputs.xcode }}.app"
+          preferred="/Applications/Xcode_${{ inputs.xcode || '26.6' }}.app"
           if [ -d "$preferred" ]; then
             chosen="$preferred"
           else
@@ -203,11 +205,30 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euxo pipefail
-          # C21Y has no validated iOS 16.5 kernelcache pin or prelink tool.
-          # Build the native xnu-8796 Mach-O directly; Linux CI uses the same
-          # --skip-prelink path. `kernel.prelink.kernel` only satisfies the
-          # config read that happens before this branch (scripts/unixnu/kernel.py).
           ./unixnu build kernel --skip-prelink 2>&1 | tee "$GITHUB_WORKSPACE/kernel.log"
+
+      - name: Full prelink with verified 20F66 inputs
+        working-directory: UniXNU
+        run: |
+          set -euxo pipefail
+          WORK=out/realme-c21y-rmx3261/ios-16.5-20F66/realme-c21y-rmx3261
+          REF=2a265afdbd95d45e4a90664157e793c3bfee3755
+          BASE="https://raw.githubusercontent.com/Asultop/UniXNU-NX769J/$REF"
+          mkdir -p "$WORK/tree/scripts"
+          curl -fsSL "$BASE/scripts/emit-prelink-nx769j.py" -o "$WORK/tree/scripts/emit-prelink-20f66.py"
+          curl -fsSL "$BASE/os-profiles/ios-16.5-20F66/profile.toml" -o "$RUNNER_TEMP/20f66-reference.toml"
+          python3 - "$GITHUB_WORKSPACE/device/board.toml" "$RUNNER_TEMP/20f66-reference.toml" <<'PY'
+          import json, sys, tomllib
+          from pathlib import Path
+          board, reference = map(Path, sys.argv[1:])
+          spec = tomllib.loads(reference.read_text())['kernel']['prelink']
+          assert spec['kernelcache_sha256'] == 'e6fa75598f47b5a9460a60913e2ac8e4cd6cd60eb475bb31da65b68ffbcfdad5'
+          with board.open('a') as f:
+              f.write('\ntool = "scripts/emit-prelink-20f66.py"\n')
+              for key in ('kernelcache_sha256', 'slide', 'roots'):
+                  f.write(f'{key} = {json.dumps(spec[key])}\n')
+          PY
+          ./unixnu build prelink 2>&1 | tee "$GITHUB_WORKSPACE/prelink.log"
 
       - name: Check the SdhciBlock storage bindings against the kernel
         # The driver's IOStorageFamily imports are bound to absolute addresses
@@ -225,6 +246,21 @@ jobs:
           test -f "$KERNEL"
           python3 "$GITHUB_WORKSPACE/device/scripts/check-sdhci-bindings.py" "$KERNEL" \
             "$GITHUB_WORKSPACE/device/drivers/SdhciBlock/storage-bindings.json"
+
+      - name: Require relocation and ABI validation
+        working-directory: UniXNU
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          report, = Path('out').glob('*/*/*/kernel/kernel.json')
+          data = json.loads(report.read_text())
+          keys = ('instruction_relocation_complete', 'abi_qualified', 'loadable')
+          print({key: data.get(key) for key in keys})
+          if not all(data.get(key) is True for key in keys):
+              raise SystemExit('Full prelink candidate did not pass relocation and ABI validation')
+          PY
 
       - name: Apply BBK A2 bring-up kernel patches
         working-directory: UniXNU
@@ -284,6 +320,7 @@ jobs:
           path: |
             kernel.log
             payload.log
+            prelink.log
             status.txt
             UniXNU/out/*/*/*/logs/*.log
           if-no-files-found: warn
