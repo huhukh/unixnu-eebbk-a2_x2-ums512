@@ -1,8 +1,8 @@
 diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index e5336e5..7193105 100644
 --- a/osfmk/arm64/start.s
 +++ b/osfmk/arm64/start.s
-@@ -33,7 +33,9 @@
- #include <mach_assert.h>
+@@ -34,5 +34,7 @@
  #include <machine/asm.h>
  #include "assym.s"
 +#if defined(APPLE_ARM64_ARCH_FAMILY)
@@ -10,7 +10,6 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
 +#endif
  #include <arm64/exception_asm.h>
  
- #if __ARM_KERNEL_PROTECT__
 @@ -775,9 +777,11 @@
  #endif  // APPLE_ARM64_ARCH_FAMILY
  
