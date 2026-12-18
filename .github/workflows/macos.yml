@@ -75,7 +75,11 @@ jobs:
       - name: Clone UniXNU core
         run: |
           set -eux
-          git clone -q --depth 1 --recurse-submodules --shallow-submodules https://github.com/UniXNU/UniXNU.git UniXNU
+          git init -q UniXNU
+          git -C UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C UniXNU fetch -q --depth 1 origin 0e5f6834c7f179bb08dc6ac98b8b6d20cfe0a3a5
+          git -C UniXNU checkout -q --detach FETCH_HEAD
+          git -C UniXNU submodule update --init --recursive --depth 1
           test -f UniXNU/scripts/unixnu/cli.py
           test -f UniXNU/package/UniXNUPkg/Application/UniXNU/UniXNU.inf
           du -sh UniXNU
