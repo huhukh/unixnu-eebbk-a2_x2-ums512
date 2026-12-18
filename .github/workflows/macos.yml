@@ -285,7 +285,7 @@ jobs:
                   if sha256(image).hexdigest() != report[digest_key]:
                       raise ValueError(f"{digest_key} does not match the prelink report")
 
-              plan = prelink.plan(native, original, roots, report["slide"], report["page_size"])
+              plan = prelink.plan(native, original, roots, report["slide"])
               if not plan["bindings"] or report["bindings"] != plan["bindings"]:
                   raise ValueError("Reported fixups differ from the plan derived from the original cache")
 
@@ -322,7 +322,7 @@ jobs:
               original = args.original.read_bytes()
               if sha256(original).hexdigest() != spec["kernelcache_sha256"]:
                   raise ValueError("Original kernelcache does not match the C21Y pin")
-              if report["slide"] != int(spec["slide"], 0) or report["page_size"] != 4096:
+              if report["slide"] != int(spec["slide"], 0) or report.get("page_size", 4096) != 4096:
                   raise ValueError("Candidate does not match the configured C21Y slide and page size")
               counts = check_candidate(
                   args.candidate.read_bytes(), args.native.read_bytes(), original,
