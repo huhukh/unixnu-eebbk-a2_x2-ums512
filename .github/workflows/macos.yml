@@ -261,7 +261,7 @@ jobs:
           set -euxo pipefail
           WORK=out/realme-c21y-rmx3261/ios-16.5-20F66/realme-c21y-rmx3261
           NATIVE="$WORK/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped"
-          python3 - "$WORK/kernel/kernel.macho" "$NATIVE" out/ipsw/20F66/kernelcache.decompressed "$GITHUB_WORKSPACE/device/board.toml" "$WORK/tree/kits/XnuPrelink" <<'PY'
+          python3 - "$WORK/kernel/kernel.macho" "$NATIVE" out/ipsw/20F66/kernelcache.decompressed "$GITHUB_WORKSPACE/device/board.toml" "$WORK/tree/kits/XnuPrelink" "$GITHUB_WORKSPACE/device/drivers/SdhciBlock/storage-bindings.json" <<'PY'
           #!/usr/bin/env python3
           """Verify the static fixups in a C21Y ARM64 prelink candidate."""
 
@@ -309,12 +309,63 @@ jobs:
               return counts
 
 
+          def verify_code_and_storage(candidate, original, report, bindings, prelink, emit):
+              source = prelink.macho(original)["segments"]
+              image = prelink.macho(candidate)
+              info, = (seg for seg in source if seg["name"] == "__PRELINK_INFO")
+              at = prelink.backed_offset(source, info["va"], info["filesize"], len(original))
+              metadata = prelink.unserialize_xml(original[at:at + info["filesize"]])
+              entries = {entry["CFBundleIdentifier"]: entry for entry in metadata["_PrelinkInfoDictionary"]}
+              slide = report["slide"]
+              count = 0
+              for name in report["components"]:
+                  address = entries[name]["_PrelinkExecutableLoadAddr"]
+                  at = prelink.backed_offset(source, address, 32, len(original))
+                  for seg in prelink.macho(original, at)["segments"]:
+                      if seg["name"] != "__TEXT_EXEC" or not seg["filesize"]:
+                          continue
+                      va, size = seg["va"], seg["filesize"]
+                      src = prelink.backed_offset(source, va, size, len(original))
+                      dst = prelink.backed_offset(image["segments"], va + slide, size, len(candidate))
+                      old, new = original[src:src + size], candidate[dst:dst + size]
+                      if old != new or sha256(new).hexdigest() != report["original_executable_sha256"][name]:
+                          raise ValueError(f"Executable bytes changed for {name}")
+                      ranges = [(r["va"], r["va"] + r["size"]) for r in report["known_inline_data"]
+                                if r["module"] == name]
+                      for offset in range(0, size - 3, 4):
+                          pc = va + offset
+                          if any(start <= pc < end for start, end in ranges):
+                              continue
+                          target = emit.pc_relative_target(struct.unpack_from("<I", old, offset)[0], pc)
+                          if target is not None:
+                              actual = emit.pc_relative_target(struct.unpack_from("<I", new, offset)[0], pc + slide)
+                              if actual != (target[0] + slide, target[1]):
+                                  raise ValueError(f"PC-relative target changed for {name} at {pc:#x}")
+                              count += 1
+              if not count or count != report["pc_relative_encodings_preserved"]:
+                  raise ValueError("PC-relative instruction coverage differs from the report")
+              print(f"PC-relative instruction targets verified: {count}", flush=True)
+              expected = {
+                  "__ZTV20IOBlockStorageDevice": "vtable",
+                  "__ZN20IOBlockStorageDevice10gMetaClassE": "metaclass",
+                  "__ZN20IOBlockStorageDeviceC2EPK11OSMetaClass": "constructor",
+                  "__ZN20IOBlockStorageDeviceD2Ev": "destructor",
+              }
+              exports = prelink.exports(candidate, image)
+              for name, key in expected.items():
+                  values = {address for address, symbols in exports.items() if name in symbols}
+                  if values != {int(bindings[key], 16)}:
+                      raise ValueError(f"Linked storage ABI symbol does not match {key}: {name}")
+              print(f"Linked storage ABI symbols verified: {len(expected)}")
+
+
           def main():
               parser = argparse.ArgumentParser(description=__doc__)
-              for name in ("candidate", "native", "original", "board", "kit"):
+              for name in ("candidate", "native", "original", "board", "kit", "bindings"):
                   parser.add_argument(name, type=Path)
               args = parser.parse_args()
               sys.path.insert(0, str(args.kit.resolve()))
+              import emit_prelink
               import native_prelink
 
               spec = tomllib.loads(args.board.read_text(encoding="utf-8"))["kernel"]["prelink"]
@@ -324,11 +375,14 @@ jobs:
                   raise ValueError("Original kernelcache does not match the C21Y pin")
               if report["slide"] != int(spec["slide"], 0) or report.get("page_size", 4096) != 4096:
                   raise ValueError("Candidate does not match the configured C21Y slide and page size")
+              candidate = args.candidate.read_bytes()
               counts = check_candidate(
-                  args.candidate.read_bytes(), args.native.read_bytes(), original,
+                  candidate, args.native.read_bytes(), original,
                   report, spec["roots"], native_prelink,
               )
               print(f"Static pointer fixups verified: {sum(counts.values())} ({dict(counts)})")
+              bindings = json.loads(args.bindings.read_text(encoding="utf-8"))
+              verify_code_and_storage(candidate, original, report, bindings, native_prelink, emit_prelink)
               blockers = [key for key in ("instruction_relocation_complete", "abi_qualified", "loadable")
                           if report.get(key) is not True]
               if blockers:
