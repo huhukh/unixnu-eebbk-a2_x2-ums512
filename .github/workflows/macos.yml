@@ -445,8 +445,10 @@ jobs:
                               if add & 0xffc00000 == 0xf9400000 and (add >> 5) & 31 == destination_register and destination_register != 31:
                                   page, _ = emit.pc_relative_target(word, pc + slide)
                                   address_loaded = page + ((add >> 10) & 4095) * 8
-                                  if any(seg["va"] <= address_loaded <= seg["va"] + seg["size"] - 8 for seg in destination):
-                                      counts["adjacent_adrp_ldr_mapped"] += 1
+                                  mapped = any(seg["va"] <= address_loaded <= seg["va"] + seg["size"] - 8
+                                               for seg in destination)
+                                  key = "adjacent_adrp_ldr_mapped" if mapped else "adjacent_adrp_ldr_unmapped"
+                                  counts[key] += 1
                                       continue
                               counts["adrp_requires_dataflow"] += 1
                               continue
