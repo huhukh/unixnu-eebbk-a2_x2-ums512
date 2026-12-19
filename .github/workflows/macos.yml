@@ -483,7 +483,16 @@ jobs:
                                   next_word & 0x7f800000 in (0x12800000, 0x52800000, 0x72800000)
                                   and next_word & 31 != destination_register
                               )
-                              if next_word != 0xd503201f and not writes_other_register:
+                              writes_other_address = (
+                                  next_word & 0x1f000000 == 0x10000000
+                                  and next_word & 31 != destination_register
+                              )
+                              copies_to_other_register = (
+                                  next_word & 0x7fe0ffe0 == 0x2a0003e0
+                                  and next_word & 31 != destination_register
+                              )
+                              if not (next_word == 0xd503201f or writes_other_register
+                                      or writes_other_address or copies_to_other_register):
                                   break
                               use_index += 4
                           if use_index + 4 > size or any(
