@@ -208,6 +208,10 @@ private:
     uint64_t partitionFirstLba = 0;    // eMMC sector of published window sector 0
     uint64_t userdataFirstLba = 0;     // eMMC sector of the userdata partition
     uint64_t userdataBlocks = 0;       // sectors of the userdata partition
+    NativeSdhciBlock *controller = nullptr;
+    NativeSdhciBlock *systemOsDevice = nullptr;
+    uint64_t systemOsFirstLba = 0;
+    uint64_t systemOsBlocks = 0;
     bool windowPublished = false;      // publishing the SHNGROOT OS window
     bool online = false;
     bool ownsDevice = false;
@@ -252,6 +256,7 @@ private:
     bool readGptHeader();
     bool findUserdataPartition();
     bool readRootLayout();
+    bool publishSystemOs();
     const uint8_t *sectorData() const
     {
         return static_cast<const uint8_t *>(transferMemory->getBytesNoCopy());
@@ -612,51 +617,88 @@ bool NativeSdhciBlock::readRootLayout()
         IOLog("NativeSdhciBlock: unusable SHNGROOT header\n");
         return false;
     }
+    struct Window {
+        uint64_t first = 0;
+        uint64_t blocks = 0;
+    };
+    Window os, systemOs;
+    if (imageBytes / kBlockBytes > userdataBlocks || imageBytes % kBlockBytes != 0) {
+        return false;
+    }
     for (uint32_t index = 0; index < count; ++index) {
         const uint8_t *entry = manifestBlock + 24 + index * kEntryBytes;
         char name[33] = {};
         memcpy(name, entry, 32);
-        uint64_t offset = 0;
-        uint64_t size = 0;
-        uint32_t blockSize = 0;
-        uint32_t flags = 0;
+        Window *window = nullptr;
+        if (strcmp(name, "OS") == 0) {
+            window = &os;
+        } else if (strcmp(name, "SystemOS") == 0) {
+            window = &systemOs;
+        } else {
+            continue;
+        }
+        uint64_t offset = 0, size = 0;
+        uint32_t blockSize = 0, flags = 0;
         memcpy(&offset, entry + 32, sizeof(offset));
         memcpy(&size, entry + 40, sizeof(size));
         memcpy(&blockSize, entry + 48, sizeof(blockSize));
         memcpy(&flags, entry + 52, sizeof(flags));
-        IOLog("NativeSdhciBlock: root layout entry %u %s offset=0x%llx size=%llu block=%u flags=0x%x\n",
-              index, name, offset, size, blockSize, flags);
-        if (strcmp(name, "OS") != 0) {
-            continue;
-        }
-        if (blockSize != kBlockBytes || (offset % kBlockBytes) != 0 || (size % kBlockBytes) != 0) {
-            IOLog("NativeSdhciBlock: OS window is not 512-byte aligned\n");
+        if (window->blocks || blockSize != kBlockBytes || flags != 1 ||
+            offset < kManifestBytes || offset % kBlockBytes || !size || size % kBlockBytes ||
+            offset > imageBytes || size > imageBytes - offset) {
             return false;
         }
-        const uint64_t firstSector = offset / kBlockBytes;
-        const uint64_t blocks = size / kBlockBytes;
-        if (blocks == 0 || firstSector >= userdataBlocks || blocks > userdataBlocks - firstSector) {
-            IOLog("NativeSdhciBlock: OS window lies outside the userdata partition\n");
-            return false;
-        }
-        partitionFirstLba = userdataFirstLba + firstSector;
-        capacity = blocks;
-        windowPublished = true;
-        native_sdhci_root_layout = 1;
-        native_sdhci_window_base_lba = partitionFirstLba;
-        native_sdhci_window_blocks = blocks;
-        IOLog("NativeSdhciBlock: window OS offset=0x%llx size=%llu blocks=0x%llx -> base_lba=0x%llx\n",
-              offset, size, blocks, partitionFirstLba);
-        return true;
+        window->first = offset / kBlockBytes;
+        window->blocks = size / kBlockBytes;
     }
-    IOLog("NativeSdhciBlock: SHNGROOT has no OS window\n");
-    return false;
+    if (!os.blocks || (systemOs.blocks && os.first < systemOs.first + systemOs.blocks &&
+                        systemOs.first < os.first + os.blocks)) {
+        return false;
+    }
+    partitionFirstLba = userdataFirstLba + os.first;
+    capacity = os.blocks;
+    if (systemOs.blocks) {
+        systemOsFirstLba = userdataFirstLba + systemOs.first;
+        systemOsBlocks = systemOs.blocks;
+    }
+    windowPublished = true;
+    native_sdhci_root_layout = 1;
+    native_sdhci_window_base_lba = partitionFirstLba;
+    native_sdhci_window_blocks = capacity;
+    return true;
+}
+
+bool NativeSdhciBlock::publishSystemOs()
+{
+    auto *child = new NativeSdhciBlock;
+    if (!child) {
+        return false;
+    }
+    if (!child->init() || !child->attach(this)) {
+        child->release();
+        return false;
+    }
+    child->controller = this;
+    child->partitionFirstLba = systemOsFirstLba;
+    child->capacity = systemOsBlocks;
+    if (!child->start(this)) {
+        child->detach(this);
+        child->release();
+        return false;
+    }
+    systemOsDevice = child;
+    child->registerService();
+    return true;
 }
 
 bool NativeSdhciBlock::start(IOService *provider)
 {
     if (!provider) {
         return false;
+    }
+    if (controller) {
+        online = provider == controller && capacity != 0 && IOBlockStorageDevice::start(provider);
+        return online;
     }
     IOLog("NativeSdhciBlock: start node=%s\n", provider->getName());
     if (!IOBlockStorageDevice::start(provider)) {
@@ -734,6 +776,9 @@ bool NativeSdhciBlock::start(IOService *provider)
     native_sdhci_sectors = capacity;
     IOLog("NativeSdhciBlock: block device online, 0x%llx blocks of %u bytes (%s)\n",
           capacity, kBlockBytes, windowPublished ? "OS window" : "userdata partition");
+    if (systemOsBlocks && !publishSystemOs()) {
+        IOLog("NativeSdhciBlock: could not publish SystemOS\n");
+    }
     registerService();
     return true;
 }
@@ -751,19 +796,23 @@ IOReturn NativeSdhciBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 b
     }
     uint64_t actual = 0;
     IOReturn result = kIOReturnSuccess;
-    IOLockLock(gate);
-    while (online && actual < count * kBlockBytes) {
-        if (!readSector(partitionFirstLba + block + actual / kBlockBytes)) {
+    auto *transport = controller ? controller : this;
+    IOLockLock(transport->gate);
+    if (!online || !transport->online) {
+        result = kIOReturnNotReady;
+    }
+    while (result == kIOReturnSuccess && actual < count * kBlockBytes) {
+        if (!transport->readSector(partitionFirstLba + block + actual / kBlockBytes)) {
             result = kIOReturnIOError;
             break;
         }
-        if (buffer->writeBytes(actual, sectorData(), kBlockBytes) != kBlockBytes) {
+        if (buffer->writeBytes(actual, transport->sectorData(), kBlockBytes) != kBlockBytes) {
             result = kIOReturnIOError;
             break;
         }
         actual += kBlockBytes;
     }
-    IOLockUnlock(gate);
+    IOLockUnlock(transport->gate);
     completion->action(completion->target, completion->parameter, result, actual);
     return kIOReturnSuccess;
 }
@@ -772,7 +821,19 @@ void NativeSdhciBlock::stop(IOService *provider)
 {
     // Never reset the controller: cboot's state is what makes it work, and a
     // reset would also take the bootloader's card initialisation away.
-    online = false;
+    auto *transport = controller ? controller : this;
+    if (transport->gate) {
+        IOLockLock(transport->gate);
+        online = false;
+        IOLockUnlock(transport->gate);
+    } else {
+        online = false;
+    }
+    if (systemOsDevice) {
+        systemOsDevice->terminate(kIOServiceSynchronous);
+        systemOsDevice->release();
+        systemOsDevice = nullptr;
+    }
     IOBlockStorageDevice::stop(provider);
 }
 
