@@ -90,6 +90,44 @@ namespace C21YDisplay {
 
 enum class Signal { Supply, PositiveBias, NegativeBias, Reset, Backlight };
 
+// Register layout: sprd,sharkl5-gpio in the C21Y stock DTB at 0x32070000.
+// The caller must map the controller, configure pinmux and share this lock
+// with every user of the GPIO bank.
+struct SkyworthGPIO {
+    void *context;
+    uint32_t (*read)(void *, uint32_t);
+    void (*write)(void *, uint32_t, uint32_t);
+    uintptr_t (*lock)(void *);
+    void (*unlock)(void *, uintptr_t);
+};
+
+bool setSkyworthGPIO(const SkyworthGPIO &io, Signal signal, bool high)
+{
+    if (!io.read || !io.write || !io.lock || !io.unlock) return false;
+
+    unsigned pin;
+    switch (signal) {
+    case Signal::PositiveBias: pin = 132; break;
+    case Signal::NegativeBias: pin = 133; break;
+    case Signal::Reset: pin = 50; break;
+    default: return false;
+    }
+
+    const uint32_t bank = (pin / 16) * 0x80;
+    const uint32_t mask = 1U << (pin % 16);
+    const uintptr_t state = io.lock(io.context);
+    const auto update = [&](uint32_t reg, bool set) {
+        const uint32_t value = io.read(io.context, bank + reg);
+        io.write(io.context, bank + reg, set ? value | mask : value & ~mask);
+    };
+    update(0x04, true);  // DMSK
+    update(0x08, true);  // DIR
+    update(0x28, false); // INEN
+    update(0x00, high);  // DATA
+    io.unlock(io.context, state);
+    return true;
+}
+
 struct Platform {
     void *context;
     bool (*set)(void *, Signal, bool);
@@ -215,6 +253,20 @@ bool readRegister(SpiRead transaction, void *context, uint8_t reg, uint8_t *data
     const uint8_t command[] = {0xf3, reg, 0};
     return transaction(context, command, sizeof(command), data, size);
 }
+using SpiWrite = bool (*)(void *, const uint8_t *, size_t);
+
+// The SPI provider must transmit both the header and payload under one CS.
+// Caller-owned scratch space supports firmware chunks without a kernel stack buffer.
+bool writeRegister(SpiWrite transaction, void *context, uint8_t reg,
+                   const uint8_t *data, size_t size, uint8_t *scratch, size_t capacity)
+{
+    if (!transaction || !scratch || capacity < 2 || size > capacity - 2 ||
+        (size && !data)) return false;
+    for (size_t i = 0; i < size; ++i) scratch[i + 2] = data[i];
+    scratch[0] = 0xf2;
+    scratch[1] = reg;
+    return transaction(context, scratch, size + 2);
+}
 } // namespace C21YHimax
 
 #ifdef C21Y_SEQUENCE_SELF_TEST
@@ -270,6 +322,52 @@ int main()
     assert(C21YHimax::readRegister([](void *, const uint8_t *cmd, size_t length, uint8_t *, size_t rx) {
         return length == 3 && cmd[0] == 0xf3 && cmd[1] == 0x30 && cmd[2] == 0 && rx == 56;
     }, nullptr, 0x30, report, sizeof(report)));
+    struct MockGPIO {
+        uint32_t registers[0x800 / 4]{};
+        bool locked = false;
+    } gpio;
+    SkyworthGPIO pins{
+        &gpio,
+        [](void *x, uint32_t offset) {
+            auto &g = *static_cast<MockGPIO *>(x);
+            assert(g.locked && offset < 0x800 && offset % 4 == 0);
+            return g.registers[offset / 4];
+        },
+        [](void *x, uint32_t offset, uint32_t value) {
+            auto &g = *static_cast<MockGPIO *>(x);
+            assert(g.locked && offset < 0x800 && offset % 4 == 0);
+            g.registers[offset / 4] = value;
+        },
+        [](void *x) -> uintptr_t {
+            auto &g = *static_cast<MockGPIO *>(x);
+            assert(!g.locked);
+            g.locked = true;
+            return 42;
+        },
+        [](void *x, uintptr_t state) {
+            auto &g = *static_cast<MockGPIO *>(x);
+            assert(g.locked && state == 42);
+            g.locked = false;
+        }
+    };
+    gpio.registers[0x428 / 4] = 0xff;
+    assert(setSkyworthGPIO(pins, Signal::PositiveBias, true));
+    assert(setSkyworthGPIO(pins, Signal::NegativeBias, true));
+    assert(setSkyworthGPIO(pins, Signal::PositiveBias, false));
+    assert(setSkyworthGPIO(pins, Signal::Reset, true));
+    assert(!setSkyworthGPIO(pins, Signal::Supply, true));
+    assert(gpio.registers[0x400 / 4] == 0x20 && gpio.registers[0x404 / 4] == 0x30);
+    assert(gpio.registers[0x408 / 4] == 0x30 && gpio.registers[0x428 / 4] == 0xcf);
+    assert(gpio.registers[0x180 / 4] == 0x04 && !gpio.locked);
+    uint8_t frame[4];
+    const uint8_t payload[] = {0x12, 0x34};
+    const auto transmit = [](void *, const uint8_t *bytes, size_t size) {
+        return size == 4 && bytes[0] == 0xf2 && bytes[1] == 0x31 &&
+               bytes[2] == 0x12 && bytes[3] == 0x34;
+    };
+    assert(C21YHimax::writeRegister(transmit, nullptr, 0x31, payload, sizeof(payload), frame, sizeof(frame)));
+    assert(!C21YHimax::writeRegister(transmit, nullptr, 0x31, payload, sizeof(payload), frame, sizeof(frame) - 1));
+    std::puts("PASS: Skyworth GPIO bank mapping and Himax SPI write framing");
     struct MockDpu {
         uint32_t registers[0x200 / 4] = {};
         unsigned writes = 0;
