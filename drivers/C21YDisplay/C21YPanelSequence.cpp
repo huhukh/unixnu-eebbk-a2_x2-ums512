@@ -143,6 +143,35 @@ struct Platform {
     void (*stopVideoAndLink)(void *);
 };
 
+// The caller supplies a byte-data transaction to the stock panel bias device.
+using BiasWrite = bool (*)(void *, uint8_t reg, uint8_t value);
+
+bool programSM5109(BiasWrite write, void *context, unsigned millivolts)
+{
+    if (!write || millivolts < 4000 || millivolts > 6000 || millivolts % 100)
+        return false;
+    const uint8_t setting = static_cast<uint8_t>((millivolts - 4000) / 100);
+    return write(context, 0x00, setting) && write(context, 0x01, setting);
+}
+
+// Stock SharkL5Pro uses separate named syscon fields. The provider must
+// implement each field update as a serialized read-modify-write.
+struct DphyGlobal {
+    void *context;
+    void (*setClockGate)(void *, bool);
+    void (*setPowerDown)(void *, bool);
+    void (*delayMicroseconds)(void *, unsigned);
+};
+
+bool startDphyGlobal(const DphyGlobal &io)
+{
+    if (!io.setClockGate || !io.setPowerDown || !io.delayMicroseconds) return false;
+    io.setClockGate(io.context, true);
+    io.setPowerDown(io.context, false);
+    io.delayMicroseconds(io.context, 100);
+    return true;
+}
+
 static const uint8_t kSkyworthInit[] = {
     0x39, 0x00, 0x00, 0x04, 0xb9, 0x83, 0x10, 0x2d,
     0x39, 0x00, 0x00, 0x02, 0xbd, 0x00,
@@ -399,10 +428,14 @@ public:
 };
 
 #if defined(KERNEL)
-bool mapSkyworthProviders(SkyworthMappings<IOMemoryMap> &maps, IOService &gpio,
-                          IOService &dpu, unsigned gpioIndex, unsigned dpuIndex)
+bool startSkyworthFromProviders(SkyworthMappings<IOMemoryMap> &maps, IOService &gpio,
+                                IOService &dpu, unsigned gpioIndex, unsigned dpuIndex,
+                                const Platform &services, uintptr_t (*lock)(void *),
+                                void (*unlock)(void *, uintptr_t), uint32_t color)
 {
-    return maps.attach(gpio, dpu, gpioIndex, dpuIndex, kIOMapAnywhere | kIOMapInhibitCache);
+    if (!maps.attach(gpio, dpu, gpioIndex, dpuIndex, kIOMapAnywhere | kIOMapInhibitCache))
+        return false;
+    return maps.start(services, lock, unlock, color);
 }
 #endif
 
@@ -449,6 +482,24 @@ struct Spy {
 int main()
 {
     using namespace C21YDisplay;
+    unsigned biasWrites = 0;
+    const auto biasWrite = [](void *x, uint8_t reg, uint8_t val) {
+        auto &writes = *static_cast<unsigned *>(x);
+        assert(val == 0x14 && reg == writes);
+        ++writes;
+        return true;
+    };
+    assert(!programSM5109(biasWrite, &biasWrites, 3900) && biasWrites == 0);
+    assert(programSM5109(biasWrite, &biasWrites, 6000) && biasWrites == 2);
+    unsigned phase = 0;
+    const DphyGlobal phy{
+        &phase,
+        [](void *x, bool enabled) { assert(enabled && (*static_cast<unsigned *>(x))++ == 0); },
+        [](void *x, bool down) { assert(!down && (*static_cast<unsigned *>(x))++ == 1); },
+        [](void *x, unsigned us) { assert(us == 100 && (*static_cast<unsigned *>(x))++ == 2); }
+    };
+    assert(startDphyGlobal(phy) && phase == 3);
+    std::puts("PASS: Skyworth SM5109 bias writes and SharkL5Pro PHY power sequence");
     Spy spy{};
     Platform p{
         &spy,
