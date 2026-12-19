@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Skyworth command payloads and timings are from Realme's C21Y Android R kernel source.
-// The platform supplies PHY, GPIO, regulator, scanout and SPI operations. Link teardown must tolerate partial setup.
+// Platform owns clock, PHY, GPIO and regulator operations; no hardware is mapped by this file.
 #include <stdint.h>
 
 namespace C21YDpu {
@@ -33,6 +33,53 @@ inline bool encodeMode(const Timing &mode, R4p0Mode &registers)
     registers.dpiVertical = (mode.vFrontPorch << 20) | (mode.vBackPorch << 8) | mode.vSync;
     return true;
 }
+// Register access is supplied by the platform after clocks and DSI are ready.
+// A palette-only layer permits scanout bring-up before allocating a DMA buffer.
+struct RegisterIO {
+    void *context;
+    uint32_t (*read)(void *, uint32_t);
+    void (*write)(void *, uint32_t, uint32_t);
+};
+
+bool startSolidScanout(const RegisterIO &io, const R4p0Mode &mode, uint32_t color)
+{
+    constexpr uint32_t control = 0x004;
+    constexpr uint32_t secure = 0x014;
+    constexpr uint32_t panelSize = 0x020;
+    constexpr uint32_t blendSize = 0x024;
+    constexpr uint32_t background = 0x02c;
+    constexpr uint32_t layer0 = 0x030;
+    constexpr uint32_t layerStride = 0x030;
+    constexpr uint32_t layerControl = 0x010;
+    constexpr uint32_t dpiControl = 0x1f0;
+    constexpr uint32_t run = 1;
+    if (!io.read || !io.write || !mode.panelSize || !mode.dpiHorizontal || !mode.dpiVertical) {
+        return false;
+    }
+    const uint32_t status = io.read(io.context, control);
+    if ((status & run) || io.read(io.context, secure)) {
+        return false;
+    }
+
+    for (uint32_t layer = 0; layer < 8; ++layer) {
+        io.write(io.context, layer0 + layer * layerStride + layerControl, 0);
+    }
+    io.write(io.context, panelSize, mode.panelSize);
+    io.write(io.context, blendSize, mode.panelSize);
+    io.write(io.context, background, 0);
+    io.write(io.context, dpiControl, io.read(io.context, dpiControl) | (1U << 16));
+    io.write(io.context, 0x1f4, mode.dpiHorizontal);
+    io.write(io.context, 0x1f8, mode.dpiVertical);
+    io.write(io.context, layer0 + 0x14, mode.panelSize);
+    io.write(io.context, layer0 + 0x1c, 0);
+    io.write(io.context, layer0 + 0x20, 0xff);
+    io.write(io.context, layer0 + 0x28, color);
+    io.write(io.context, layer0 + 0x2c, 0);
+    io.write(io.context, layer0 + layerControl, 0x2005);
+    io.write(io.context, control, status | run);
+    return true;
+}
+
 } // namespace C21YDpu
 
 
@@ -223,6 +270,34 @@ int main()
     assert(C21YHimax::readRegister([](void *, const uint8_t *cmd, size_t length, uint8_t *, size_t rx) {
         return length == 3 && cmd[0] == 0xf3 && cmd[1] == 0x30 && cmd[2] == 0 && rx == 56;
     }, nullptr, 0x30, report, sizeof(report)));
+    struct MockDpu {
+        uint32_t registers[0x200 / 4] = {};
+        unsigned writes = 0;
+        uint32_t finalRegister = 0;
+    } dpu;
+    C21YDpu::RegisterIO mmio{
+        &dpu,
+        [](void *x, uint32_t off) { return static_cast<MockDpu *>(x)->registers[off / 4]; },
+        [](void *x, uint32_t off, uint32_t value) {
+            auto &m = *static_cast<MockDpu *>(x);
+            assert(off < 0x200 && off % 4 == 0);
+            m.registers[off / 4] = value;
+            m.finalRegister = off;
+            ++m.writes;
+        }
+    };
+    C21YDpu::R4p0Mode mode = {0, 0, 0};
+    assert(C21YDpu::encodeMode(C21YDpu::skyworthMode, mode));
+    dpu.registers[0x14 / 4] = 1;
+    assert(!C21YDpu::startSolidScanout(mmio, mode, 0xff224466) && !dpu.writes);
+    dpu.registers[0x14 / 4] = 0;
+    assert(C21YDpu::startSolidScanout(mmio, mode, 0xff224466));
+    assert(dpu.registers[0x58 / 4] == 0xff224466);
+    assert(dpu.registers[0x40 / 4] == 0x2005 && dpu.registers[0x20 / 4] == mode.panelSize);
+    assert(dpu.finalRegister == 4 && (dpu.registers[1] & 1));
+    const unsigned writes = dpu.writes;
+    assert(!C21YDpu::startSolidScanout(mmio, mode, 0) && dpu.writes == writes);
+    std::puts("PASS: DPU r4p0 palette scanout and active/secure controller guards");
     std::puts("PASS: Skyworth command ordering and rollback, Himax SPI read framing");
 }
 #endif
