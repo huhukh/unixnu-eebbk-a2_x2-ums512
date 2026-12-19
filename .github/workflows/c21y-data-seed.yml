@@ -1,0 +1,91 @@
+name: Build C21Y iOS 16.5 APFS Data seed
+
+on:
+  push:
+    branches: [ci/c21y-20f66-data-seed]
+    paths: [.github/workflows/c21y-data-seed.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  seed:
+    runs-on: macos-26-intel
+    timeout-minutes: 35
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Extract and verify the Apple 20F66 OS component
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install 'remotezip==0.12.3'
+          python3 - <<'PY'
+          import hashlib, plistlib, shutil
+          from pathlib import Path
+          from remotezip import RemoteZip
+
+          url = 'https://updates.cdn-apple.com/2023SpringFCS/fullrestores/032-85130/6AB0D10A-8AF9-4F6C-8CF5-A1B315CABE88/iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw'
+          with RemoteZip(url, timeout=120) as ipsw:
+              manifest = plistlib.loads(ipsw.read('BuildManifest.plist'))
+              if manifest['ProductBuildVersion'] != '20F66':
+                  raise SystemExit('Unexpected IPSW build')
+              with ipsw.open('096-04088-077.dmg') as source, Path('os.dmg').open('wb') as out:
+                  shutil.copyfileobj(source, out, 8 << 20)
+          with Path('os.dmg').open('rb') as image:
+              digest = hashlib.file_digest(image, 'sha256').hexdigest()
+          if digest != '64354ba3475d3c34d6fc531f75585a7b24af0fdb7a3a8a2bdf95c7f351a3f290':
+              raise SystemExit(f'Unexpected OS DMG hash: {digest}')
+          print('Verified OS DMG SHA-256:', digest)
+          PY
+      - name: Generate and verify a writable APFS Data seed
+        shell: bash
+        run: |
+          set -euo pipefail
+          os_mount="$RUNNER_TEMP/c21y-os"
+          data_mount="$RUNNER_TEMP/c21y-data"
+          mkdir -p "$os_mount" "$data_mount" data-seed
+          cleanup() {
+            hdiutil detach "$data_mount" >/dev/null 2>&1 || true
+            hdiutil detach "$os_mount" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          hdiutil attach -readonly -nobrowse -owners on -mountpoint "$os_mount" os.dmg
+          test -f "$os_mount/sbin/launchd"
+          test -d "$os_mount/private/var"
+          hdiutil create -size 512m -layout NONE -fs APFS -volname Data -type UDTO "$RUNNER_TEMP/data.cdr"
+          hdiutil attach -nobrowse -owners on -mountpoint "$data_mount" "$RUNNER_TEMP/data.cdr"
+          sudo rsync -a --numeric-ids --exclude=/staged_system_apps "$os_mount/private/var/" "$data_mount/"
+          sudo mkdir -p "$data_mount/keybags" "$data_mount/mobile/tmp" "$data_mount/tmp" "$data_mount/run"
+          sudo chmod 1777 "$data_mount/tmp"
+          sync
+          diskutil verifyVolume "$data_mount"
+          hdiutil detach "$data_mount"
+          cp "$RUNNER_TEMP/data.cdr" data-seed/data.apfs
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+
+          path = Path('data-seed/data.apfs')
+          with path.open('rb') as stream:
+              stream.seek(32)
+              if stream.read(4) != b'NXSB':
+                  raise SystemExit('Expected a whole APFS container at offset zero')
+              stream.seek(0)
+              digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+          size = path.stat().st_size
+          if size % 512:
+              raise SystemExit('Data seed is not sector aligned')
+          Path('data-seed/data.json').write_text(json.dumps(
+              {'build': '20F66', 'source': 'verified OS private/var', 'bytes': size,
+               'sha256': digest, 'filesystem': 'APFS'}, indent=2) + '\n')
+          print(size, digest)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: c21y-20f66-apfs-data-seed
+          path: data-seed/
+          if-no-files-found: error
+          retention-days: 3
