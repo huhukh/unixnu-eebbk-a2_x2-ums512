@@ -491,31 +491,46 @@ jobs:
                               counts["adrp_requires_dataflow"] += 1
                               continue
                           add, = struct.unpack_from("<I", blob, use_index)
-                          if add & 0xffc00000 != 0x91000000 or destination_register == 31 or (add >> 5) & 31 != destination_register:
-                              # Integer and SIMD loads/stores with unsigned scaled immediates.
-                              memory_kind = add & 0x3fc00000
-                              scalar = memory_kind in (0x39000000, 0x39400000, 0x3d000000, 0x3d400000)
-                              vector128 = memory_kind in (0x3d800000, 0x3dc00000) and add >> 30 == 0
-                              if ((scalar or vector128) and (add >> 5) & 31 == destination_register
-                                      and destination_register != 31):
-                                  page, _ = emit.pc_relative_target(word, pc + slide)
-                                  width = 16 if vector128 else 1 << (add >> 30)
-                                  memory_address = page + ((add >> 10) & 4095) * width
-                                  mapped = any(seg["va"] <= memory_address <= seg["va"] + seg["size"] - width
-                                               for seg in destination)
-                                  operation = "ldr" if memory_kind & 0x00400000 else "str"
-                                  region = "mapped" if mapped else "unmapped"
-                                  scope = "adjacent" if use_index == index + 4 else "fallthrough"
-                                  counts[f"{scope}_adrp_{operation}_{region}"] += 1
-                                  continue
+                          scope = "adjacent" if use_index == index + 4 else "fallthrough"
+                          if destination_register == 31 or (add >> 5) & 31 != destination_register:
                               counts["adrp_requires_dataflow"] += 1
                               continue
                           page, _ = emit.pc_relative_target(word, pc + slide)
-                          target = page + ((add >> 10) & 4095)
-                          key = ("adjacent_adrp_add_mapped" if any(s["va"] <= target < s["va"] + s["size"]
-                                                                for s in destination) else "adjacent_adrp_add_unmapped")
-                          if use_index != index + 4:
-                              key = key.replace("adjacent_", "fallthrough_", 1)
+                          if add & 0xff800000 == 0x91000000:
+                              shift = 12 if add & (1 << 22) else 0
+                              target = page + (((add >> 10) & 4095) << shift)
+                              mapped = any(seg["va"] <= target < seg["va"] + seg["size"]
+                                           for seg in destination)
+                              operation = "add"
+                          else:
+                              # Decode only memory forms that leave the base
+                              # register unchanged during address calculation.
+                              memory_kind = add & 0x3fc00000
+                              scalar = memory_kind in (0x39000000, 0x39400000, 0x3d000000, 0x3d400000)
+                              vector128 = memory_kind in (0x3d800000, 0x3dc00000) and add >> 30 == 0
+                              if scalar or vector128 or add & 0xffc00000 == 0xb9800000:
+                                  width = 16 if vector128 else 1 << (add >> 30)
+                                  displacement = ((add >> 10) & 4095) * width
+                                  operation = "ldr" if memory_kind & 0x00400000 or add & 0xffc00000 == 0xb9800000 else "str"
+                              elif add & 0x3fe00c00 in (0x38000000, 0x38400000):
+                                  width = 1 << (add >> 30)
+                                  immediate = (add >> 12) & 511
+                                  displacement = (immediate ^ 256) - 256
+                                  operation = "ldur" if add & 0x00400000 else "stur"
+                              elif add & 0x7f800000 == 0x29000000:
+                                  element_width = 8 if add & (1 << 31) else 4
+                                  width = 2 * element_width
+                                  immediate = (add >> 15) & 127
+                                  displacement = ((immediate ^ 64) - 64) * element_width
+                                  operation = "ldp" if add & 0x00400000 else "stp"
+                              else:
+                                  counts["adrp_requires_dataflow"] += 1
+                                  continue
+                              target = page + displacement
+                              mapped = any(seg["va"] <= target <= seg["va"] + seg["size"] - width
+                                           for seg in destination)
+                          region = "mapped" if mapped else "unmapped"
+                          key = f"{scope}_adrp_{operation}_{region}"
                           counts[key] += 1
               return counts
 
