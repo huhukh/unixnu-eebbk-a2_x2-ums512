@@ -3,10 +3,9 @@
  * SoC family: Unisoc UMS512 / T610 (SharkL5Pro).
  *
  * Every value marked "live" was read read-only from the running stock
- * kernel's DT (/proc/device-tree) on serial 1804093810BA06J3 and is
+ * kernel's DT (/proc/device-tree) on the RMX3261 test unit and is
  * recorded in docs/HARDWARE_EVIDENCE.md. Values not yet proven are not
- * invented here: display, touch, PMIC, Wi-Fi, GPU and storage stay out
- * until their exact stock wiring is captured.
+ * invented here: unverified bindings stay out until their stock wiring is captured.
  */
 /dts-v1/;
 /include/ "ums512.dtsi"
@@ -20,9 +19,40 @@
     chosen {
         /* live: /chosen/stdout-path = "/soc/ap-apb/serial@70100000". The port
          * has no ap-apb bus node yet, so the same UART is addressed as
-         * /soc/serial@70100000 — the path our own dtsi defines. */
+         * /soc/serial@70100000 â€” the path our own dtsi defines. */
         stdout-path = "/soc/serial@70100000";
         bootargs = "console=ttyS1,115200n8";
+    };
+
+    soc {
+        /* Stock UMS512 GPU node; SurfaceFlinger identifies Mali-G52. */
+        gpu@60000000 {
+            compatible = "sprd,mali-gondul";
+            reg = <0 0x60000000 0 0x100000>;
+            interrupt-parent = <&gic>;
+            interrupts = <0 60 4>, <0 60 4>, <0 60 4>;
+            status = "disabled";
+        };
+
+        /* The stock overlay and sysfs identify Himax on SPI2 / CS0.
+         * GPIO 144 (IRQ) and 145 (reset) need a C21Y GPIO provider.
+         */
+        spi@70a00000 {
+            compatible = "sprd,sc9860-spi", "sprd,sharkl5pro-spi";
+            reg = <0 0x70a00000 0 0x1000>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+            status = "disabled";
+
+            touchscreen@0 {
+                compatible = "himax,hxcommon";
+                reg = <0>;
+                spi-max-frequency = <10000000>;
+                touchscreen-size-x = <720>;
+                touchscreen-size-y = <1600>;
+                status = "disabled";
+            };
+        };
     };
 
     /*
@@ -98,6 +128,45 @@
         };
         debug: debug-mem@100000000 {
             reg = <0x1 0x0 0 0x1000>;
+        };
+    };
+};
+
+
+/* Restrict the common placeholders to the register ranges reported by stock. */
+&dpu {
+    sprd,ip = "dpu-r4p0";
+    reg = <0 0x20300000 0 0x1000>;
+    interrupt-parent = <&gic>;
+    interrupts = <0 27 4>;
+};
+
+&dsi {
+    sprd,ip = "sprd,dsi-ctrl r3p1";
+    reg = <0 0x20400000 0 0x1000>;
+    interrupt-parent = <&gic>;
+    interrupts = <0 30 4>, <0 31 4>;
+    #address-cells = <1>;
+    #size-cells = <0>;
+
+    /* Stock lcd_hx83102d_skyworth_mipi_hd.dtsi shipping mode. */
+    panel@0 {
+        compatible = "sprd,generic-mipi-panel";
+        reg = <0>;
+        sprd,dsi-work-mode = <1>;
+        sprd,dsi-lane-number = <4>;
+        status = "disabled";
+
+        panel-timing {
+            clock-frequency = <76800000>;
+            hactive = <720>;
+            vactive = <1600>;
+            hback-porch = <18>;
+            hfront-porch = <18>;
+            vback-porch = <36>;
+            vfront-porch = <42>;
+            hsync-len = <4>;
+            vsync-len = <2>;
         };
     };
 };
