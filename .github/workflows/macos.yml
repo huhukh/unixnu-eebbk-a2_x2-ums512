@@ -209,6 +209,14 @@ jobs:
           ./unixnu defconfig realme-c21y-rmx3261_defconfig -D "$GITHUB_WORKSPACE/device"
           ./unixnu status -D "$GITHUB_WORKSPACE/device" | tee "$GITHUB_WORKSPACE/status.txt"
 
+      - name: Test the C21Y HX83102D report decoder
+        if: github.ref_name == 'ci/c21y-20f66-prelink'
+        run: |
+          set -euo pipefail
+          xcrun clang++ -std=c++11 -Wall -Wextra -Werror -DC21Y_HIMAX_SELF_TEST \
+            device/drivers/C21YHimax/C21YHimaxReport.cpp -o "$RUNNER_TEMP/c21y-himax-test"
+          "$RUNNER_TEMP/c21y-himax-test"
+
       - name: Build kernel
         working-directory: UniXNU
         env:
