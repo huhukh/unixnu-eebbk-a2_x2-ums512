@@ -241,6 +241,98 @@ bool prepareSkyworth(const Platform &platform)
     return false;
 }
 
+// The device owner must hold both uncached mappings through the lifetime of
+// the display and serialize startup with any other user of the same registers.
+struct MappedSkyworth {
+    volatile uint32_t *gpio;
+    size_t gpioBytes;
+    volatile uint32_t *dpu;
+    size_t dpuBytes;
+    uint32_t color;
+    Platform linkAndPower;
+    uintptr_t (*lockGPIO)(void *);
+    void (*unlockGPIO)(void *, uintptr_t);
+};
+
+bool startMappedSkyworth(MappedSkyworth &board)
+{
+    const Platform &services = board.linkAndPower;
+    if (!board.gpio || board.gpioBytes < 0x42c || !board.dpu ||
+        board.dpuBytes < 0x200 ||
+        (reinterpret_cast<uintptr_t>(board.gpio) % alignof(uint32_t)) ||
+        (reinterpret_cast<uintptr_t>(board.dpu) % alignof(uint32_t)) ||
+        !board.lockGPIO || !board.unlockGPIO || !services.set || !services.delay ||
+        !services.setBiasMillivolts || !services.prepareLink || !services.genericWrite ||
+        !services.startVideo || !services.stopVideoAndLink) return false;
+
+    if ((board.dpu[0x04 / 4] & 1) || board.dpu[0x14 / 4]) return false;
+
+    const Platform panel{
+        &board,
+        [](void *context, Signal signal, bool high) {
+            auto &b = *static_cast<MappedSkyworth *>(context);
+            if (signal == Signal::Supply || signal == Signal::Backlight)
+                return b.linkAndPower.set(b.linkAndPower.context, signal, high);
+
+            const SkyworthGPIO registers{
+                context,
+                [](void *x, uint32_t offset) {
+                    return static_cast<MappedSkyworth *>(x)->gpio[offset / 4];
+                },
+                [](void *x, uint32_t offset, uint32_t value) {
+                    static_cast<MappedSkyworth *>(x)->gpio[offset / 4] = value;
+                },
+                [](void *x) {
+                    auto &m = *static_cast<MappedSkyworth *>(x);
+                    return m.lockGPIO(m.linkAndPower.context);
+                },
+                [](void *x, uintptr_t token) {
+                    auto &m = *static_cast<MappedSkyworth *>(x);
+                    m.unlockGPIO(m.linkAndPower.context, token);
+                }
+            };
+            return setSkyworthGPIO(registers, signal, high);
+        },
+        [](void *context, unsigned milliseconds) {
+            const auto &p = static_cast<MappedSkyworth *>(context)->linkAndPower;
+            p.delay(p.context, milliseconds);
+        },
+        [](void *context, unsigned millivolts) {
+            const auto &p = static_cast<MappedSkyworth *>(context)->linkAndPower;
+            return p.setBiasMillivolts(p.context, millivolts);
+        },
+        [](void *context, unsigned lanes, unsigned bitClock, unsigned escapeClock) {
+            const auto &p = static_cast<MappedSkyworth *>(context)->linkAndPower;
+            return p.prepareLink(p.context, lanes, bitClock, escapeClock);
+        },
+        [](void *context, const uint8_t *data, size_t size) {
+            const auto &p = static_cast<MappedSkyworth *>(context)->linkAndPower;
+            return p.genericWrite(p.context, data, size);
+        },
+        [](void *context, const C21YDpu::R4p0Mode &mode) {
+            auto &b = *static_cast<MappedSkyworth *>(context);
+            const C21YDpu::RegisterIO registers{
+                context,
+                [](void *x, uint32_t offset) {
+                    return static_cast<MappedSkyworth *>(x)->dpu[offset / 4];
+                },
+                [](void *x, uint32_t offset, uint32_t value) {
+                    static_cast<MappedSkyworth *>(x)->dpu[offset / 4] = value;
+                }
+            };
+            const auto &p = b.linkAndPower;
+            if ((registers.read(context, 0x04) & 1) || registers.read(context, 0x14)) return false;
+            return p.startVideo(p.context, mode) &&
+                   C21YDpu::startSolidScanout(registers, mode, b.color);
+        },
+        [](void *context) {
+            const auto &p = static_cast<MappedSkyworth *>(context)->linkAndPower;
+            p.stopVideoAndLink(p.context);
+        }
+    };
+    return prepareSkyworth(panel);
+}
+
 } // namespace C21YDisplay
 
 namespace C21YHimax {
@@ -395,6 +487,22 @@ int main()
     assert(dpu.finalRegister == 4 && (dpu.registers[1] & 1));
     const unsigned writes = dpu.writes;
     assert(!C21YDpu::startSolidScanout(mmio, mode, 0) && dpu.writes == writes);
+    spy = Spy{};
+    uint32_t mappedDpu[0x200 / 4]{};
+    MappedSkyworth mapped{
+        gpio.registers, sizeof(gpio.registers), mappedDpu, 0x1fc, 0xff112233, p,
+        [](void *) -> uintptr_t { return 9; },
+        [](void *, uintptr_t token) { assert(token == 9); }
+    };
+    assert(!startMappedSkyworth(mapped) && !spy.supply && !spy.packets);
+    mapped.dpuBytes = sizeof(mappedDpu);
+    mappedDpu[0x14 / 4] = 1;
+    assert(!startMappedSkyworth(mapped) && !spy.supply && !spy.packets);
+    mappedDpu[0x14 / 4] = 0;
+    assert(startMappedSkyworth(mapped) && spy.supply && spy.packets == 40);
+    assert((gpio.registers[0x400 / 4] & 0x30) == 0x30);
+    assert(mappedDpu[1] == 1 && mappedDpu[0x58 / 4] == 0xff112233);
+    std::puts("PASS: Skyworth panel sequence drives GPIO and DPU register windows");
     std::puts("PASS: DPU r4p0 palette scanout and active/secure controller guards");
     std::puts("PASS: Skyworth command ordering and rollback, Himax SPI read framing");
 }
