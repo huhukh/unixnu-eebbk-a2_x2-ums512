@@ -719,7 +719,7 @@ bool NativeSdhciBlock::publishWindow(NativeSdhciBlock *&device, uint64_t first, 
     if (!child) {
         return false;
     }
-    if (!child->init() || !child->attach(this)) {
+    if (!child->init(nullptr) || !child->attach(this)) {
         child->release();
         return false;
     }
