@@ -425,37 +425,66 @@ jobs:
                               previous, = struct.unpack_from("<I", blob, index - 4)
                               if previous & 0xffc00000 == 0xf9400000 and previous & 31 == (word >> 5) & 31:
                                   counts["indirect_call_immediately_loads_target"] += 1
-                          # LDR Xt, literal followed by BLR Xt has a statically
-                          # checkable fall-through target when the slot is a known fixup.
-                          if index >= 4 and not any(start <= pc - 4 < end for start, end in literals):
-                              load, = struct.unpack_from("<I", blob, index - 4)
-                              target_register = (word >> 5) & 31
-                              if load & 0xff000000 == 0x58000000 and target_register != 31 and load & 31 == target_register:
-                                  immediate = (load >> 5) & 0x7ffff
-                                  displacement = (immediate ^ 0x40000) - 0x40000
-                                  target = fixups.get(pc + slide - 4 + displacement * 4)
-                                  if target is not None:
-                                      require_executable(pc + slide, target)
-                                      counts["indirect_literal_fallthrough_target_verified"] += 1
-                          if index < 8 or any(start < pc and pc - 8 < end for start, end in literals):
+                          # Walk backwards across register-only argument setup.
+                          # A matching MOV aliases the tracked target; writes to
+                          # that target by any other instruction stop the walk.
+                          target_register = (word >> 5) & 31
+                          if target_register == 31:
                               continue
-                          adrp, ldr = struct.unpack_from("<II", blob, index - 8)
-                          page_pc = pc + slide - 8
+                          load_index = index - 4
+                          ldr = None
+                          for _ in range(16):
+                              if load_index < 0 or any(
+                                      start <= address + load_index < end for start, end in literals):
+                                  break
+                              instruction, = struct.unpack_from("<I", blob, load_index)
+                              output_register = instruction & 31
+                              if (output_register == target_register
+                                      and (instruction & 0xffc00000 == 0xf9400000
+                                           or instruction & 0xff000000 == 0x58000000)):
+                                  ldr = instruction
+                                  break
+                              mov = instruction & 0x7fe0ffe0 == 0x2a0003e0
+                              if mov and output_register == target_register:
+                                  source_register = (instruction >> 16) & 31
+                                  if not instruction & (1 << 31) or source_register == 31:
+                                      break
+                                  target_register = source_register
+                              elif instruction != 0xd503201f and not (
+                                      output_register != target_register
+                                      and (mov or instruction & 0x7f800000 in (
+                                          0x12800000, 0x52800000, 0x72800000)
+                                           or instruction & 0x7f800000 == 0x11000000)):
+                                  break
+                              load_index -= 4
+                          if ldr is None:
+                              continue
+                          load_pc = address + load_index + slide
+                          if ldr & 0xff000000 == 0x58000000:
+                              immediate = (ldr >> 5) & 0x7ffff
+                              displacement = (immediate ^ 0x40000) - 0x40000
+                              literal_target = fixups.get(load_pc + displacement * 4)
+                              if literal_target is not None:
+                                  require_executable(pc + slide, literal_target)
+                                  counts["indirect_literal_fallthrough_target_verified"] += 1
+                              continue
+                          if load_index < 4 or any(
+                                  start <= address + load_index - 4 < end for start, end in literals):
+                              continue
+                          adrp, = struct.unpack_from("<I", blob, load_index - 4)
+                          page_pc = load_pc - 4
                           address_offset = 0
-                          if (adrp & 0xffc00000 == 0x91000000 and index >= 12
-                                  and not any(start < pc and pc - 12 < end for start, end in literals)):
+                          if (adrp & 0xffc00000 == 0x91000000 and load_index >= 8
+                                  and not any(start <= address + load_index - 8 < end for start, end in literals)):
                               add = adrp
-                              adrp, = struct.unpack_from("<I", blob, index - 12)
+                              adrp, = struct.unpack_from("<I", blob, load_index - 8)
                               if (add >> 5) & 31 != adrp & 31 or add & 31 != (ldr >> 5) & 31 or add & 31 == 31:
                                   continue
                               page_pc -= 4
                               address_offset = (add >> 10) & 4095
                           elif (ldr >> 5) & 31 != adrp & 31:
                               continue
-                          base = adrp & 31
-                          target_register = (word >> 5) & 31
-                          if (adrp & 0x9f000000 != 0x90000000 or ldr & 0xffc00000 != 0xf9400000
-                                  or base == 31 or target_register == 31 or ldr & 31 != target_register):
+                          if adrp & 0x9f000000 != 0x90000000 or adrp & 31 == 31:
                               continue
                           page, _ = emit.pc_relative_target(adrp, page_pc)
                           slot = page + address_offset + ((ldr >> 10) & 4095) * 8
@@ -491,8 +520,18 @@ jobs:
                                   next_word & 0x7fe0ffe0 == 0x2a0003e0
                                   and next_word & 31 != destination_register
                               )
+                              arithmetic_on_other_register = (
+                                  next_word & 0x1f800000 == 0x11000000
+                                  and next_word & 31 != destination_register
+                                  and (next_word >> 5) & 31 != destination_register
+                              )
+                              conditional_fallthrough = (
+                                  next_word & 0xff000010 == 0x54000000
+                                  or next_word & 0x7e000000 in (0x34000000, 0x36000000)
+                              )
                               if not (next_word == 0xd503201f or writes_other_register
-                                      or writes_other_address or copies_to_other_register):
+                                      or writes_other_address or copies_to_other_register
+                                      or arithmetic_on_other_register or conditional_fallthrough):
                                   break
                               use_index += 4
                           if use_index + 4 > size or any(
