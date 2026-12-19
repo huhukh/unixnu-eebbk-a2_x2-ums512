@@ -440,14 +440,25 @@ jobs:
                           if index < 8 or any(start < pc and pc - 8 < end for start, end in literals):
                               continue
                           adrp, ldr = struct.unpack_from("<II", blob, index - 8)
+                          page_pc = pc + slide - 8
+                          address_offset = 0
+                          if (adrp & 0xffc00000 == 0x91000000 and index >= 12
+                                  and not any(start < pc and pc - 12 < end for start, end in literals)):
+                              add = adrp
+                              adrp, = struct.unpack_from("<I", blob, index - 12)
+                              if (add >> 5) & 31 != adrp & 31 or add & 31 != (ldr >> 5) & 31 or add & 31 == 31:
+                                  continue
+                              page_pc -= 4
+                              address_offset = (add >> 10) & 4095
+                          elif (ldr >> 5) & 31 != adrp & 31:
+                              continue
                           base = adrp & 31
                           target_register = (word >> 5) & 31
                           if (adrp & 0x9f000000 != 0x90000000 or ldr & 0xffc00000 != 0xf9400000
-                                  or base == 31 or target_register == 31 or (ldr >> 5) & 31 != base
-                                  or ldr & 31 != target_register):
+                                  or base == 31 or target_register == 31 or ldr & 31 != target_register):
                               continue
-                          page, _ = emit.pc_relative_target(adrp, pc + slide - 8)
-                          slot = page + ((ldr >> 10) & 4095) * 8
+                          page, _ = emit.pc_relative_target(adrp, page_pc)
+                          slot = page + address_offset + ((ldr >> 10) & 4095) * 8
                           target = fixups.get(slot)
                           if target is None:
                               continue
@@ -461,8 +472,25 @@ jobs:
                           if index + 8 > size or any(start <= pc + 4 < end for start, end in literals):
                               counts["adrp_requires_dataflow"] += 1
                               continue
-                          add, = struct.unpack_from("<I", blob, index + 4)
                           destination_register = word & 31
+                          use_index = index + 4
+                          for _ in range(3):
+                              if use_index + 4 > size or any(
+                                      start <= address + use_index < end for start, end in literals):
+                                  break
+                              next_word, = struct.unpack_from("<I", blob, use_index)
+                              writes_other_register = (
+                                  next_word & 0x7f800000 in (0x12800000, 0x52800000, 0x72800000)
+                                  and next_word & 31 != destination_register
+                              )
+                              if next_word != 0xd503201f and not writes_other_register:
+                                  break
+                              use_index += 4
+                          if use_index + 4 > size or any(
+                                  start <= address + use_index < end for start, end in literals):
+                              counts["adrp_requires_dataflow"] += 1
+                              continue
+                          add, = struct.unpack_from("<I", blob, use_index)
                           if add & 0xffc00000 != 0x91000000 or destination_register == 31 or (add >> 5) & 31 != destination_register:
                               # Integer and SIMD loads/stores with unsigned scaled immediates.
                               memory_kind = add & 0x3fc00000
@@ -477,7 +505,8 @@ jobs:
                                                for seg in destination)
                                   operation = "ldr" if memory_kind & 0x00400000 else "str"
                                   region = "mapped" if mapped else "unmapped"
-                                  counts[f"adjacent_adrp_{operation}_{region}"] += 1
+                                  scope = "adjacent" if use_index == index + 4 else "fallthrough"
+                                  counts[f"{scope}_adrp_{operation}_{region}"] += 1
                                   continue
                               counts["adrp_requires_dataflow"] += 1
                               continue
@@ -485,6 +514,8 @@ jobs:
                           target = page + ((add >> 10) & 4095)
                           key = ("adjacent_adrp_add_mapped" if any(s["va"] <= target < s["va"] + s["size"]
                                                                 for s in destination) else "adjacent_adrp_add_unmapped")
+                          if use_index != index + 4:
+                              key = key.replace("adjacent_", "fallthrough_", 1)
                           counts[key] += 1
               return counts
 
