@@ -425,6 +425,18 @@ jobs:
                               previous, = struct.unpack_from("<I", blob, index - 4)
                               if previous & 0xffc00000 == 0xf9400000 and previous & 31 == (word >> 5) & 31:
                                   counts["indirect_call_immediately_loads_target"] += 1
+                          # LDR Xt, literal followed by BLR Xt has a statically
+                          # checkable fall-through target when the slot is a known fixup.
+                          if index >= 4 and not any(start <= pc - 4 < end for start, end in literals):
+                              load, = struct.unpack_from("<I", blob, index - 4)
+                              target_register = (word >> 5) & 31
+                              if load & 0xff000000 == 0x58000000 and target_register != 31 and load & 31 == target_register:
+                                  immediate = (load >> 5) & 0x7ffff
+                                  displacement = (immediate ^ 0x40000) - 0x40000
+                                  target = fixups.get(pc + slide - 4 + displacement * 4)
+                                  if target is not None:
+                                      require_executable(pc + slide, target)
+                                      counts["indirect_literal_fallthrough_target_verified"] += 1
                           if index < 8 or any(start < pc and pc - 8 < end for start, end in literals):
                               continue
                           adrp, ldr = struct.unpack_from("<II", blob, index - 8)
@@ -452,13 +464,19 @@ jobs:
                           add, = struct.unpack_from("<I", blob, index + 4)
                           destination_register = word & 31
                           if add & 0xffc00000 != 0x91000000 or destination_register == 31 or (add >> 5) & 31 != destination_register:
-                              if add & 0xffc00000 == 0xf9400000 and (add >> 5) & 31 == destination_register and destination_register != 31:
+                              # Integer loads/stores with unsigned scaled immediates.
+                              # Exclude sign-extending, prefetch, SIMD and writeback encodings.
+                              memory_kind = add & 0x3fc00000
+                              if (memory_kind in (0x39000000, 0x39400000)
+                                      and (add >> 5) & 31 == destination_register and destination_register != 31):
                                   page, _ = emit.pc_relative_target(word, pc + slide)
-                                  address_loaded = page + ((add >> 10) & 4095) * 8
-                                  mapped = any(seg["va"] <= address_loaded <= seg["va"] + seg["size"] - 8
+                                  width = 1 << (add >> 30)
+                                  memory_address = page + ((add >> 10) & 4095) * width
+                                  mapped = any(seg["va"] <= memory_address <= seg["va"] + seg["size"] - width
                                                for seg in destination)
-                                  key = "adjacent_adrp_ldr_mapped" if mapped else "adjacent_adrp_ldr_unmapped"
-                                  counts[key] += 1
+                                  operation = "ldr" if memory_kind == 0x39400000 else "str"
+                                  region = "mapped" if mapped else "unmapped"
+                                  counts[f"adjacent_adrp_{operation}_{region}"] += 1
                                   continue
                               counts["adrp_requires_dataflow"] += 1
                               continue
