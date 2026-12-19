@@ -464,17 +464,18 @@ jobs:
                           add, = struct.unpack_from("<I", blob, index + 4)
                           destination_register = word & 31
                           if add & 0xffc00000 != 0x91000000 or destination_register == 31 or (add >> 5) & 31 != destination_register:
-                              # Integer loads/stores with unsigned scaled immediates.
-                              # Exclude sign-extending, prefetch, SIMD and writeback encodings.
+                              # Integer and SIMD loads/stores with unsigned scaled immediates.
                               memory_kind = add & 0x3fc00000
-                              if (memory_kind in (0x39000000, 0x39400000)
-                                      and (add >> 5) & 31 == destination_register and destination_register != 31):
+                              scalar = memory_kind in (0x39000000, 0x39400000, 0x3d000000, 0x3d400000)
+                              vector128 = memory_kind in (0x3d800000, 0x3dc00000) and add >> 30 == 0
+                              if ((scalar or vector128) and (add >> 5) & 31 == destination_register
+                                      and destination_register != 31):
                                   page, _ = emit.pc_relative_target(word, pc + slide)
-                                  width = 1 << (add >> 30)
+                                  width = 16 if vector128 else 1 << (add >> 30)
                                   memory_address = page + ((add >> 10) & 4095) * width
                                   mapped = any(seg["va"] <= memory_address <= seg["va"] + seg["size"] - width
                                                for seg in destination)
-                                  operation = "ldr" if memory_kind == 0x39400000 else "str"
+                                  operation = "ldr" if memory_kind & 0x00400000 else "str"
                                   region = "mapped" if mapped else "unmapped"
                                   counts[f"adjacent_adrp_{operation}_{region}"] += 1
                                   continue
