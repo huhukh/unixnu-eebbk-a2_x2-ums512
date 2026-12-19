@@ -2,6 +2,10 @@
 // Skyworth command payloads and timings are from Realme's C21Y Android R kernel source.
 // Platform owns clock, PHY, GPIO and regulator operations; no hardware is mapped by this file.
 #include <stdint.h>
+#if defined(KERNEL)
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOService.h>
+#endif
 
 namespace C21YDpu {
 struct Timing {
@@ -333,6 +337,75 @@ bool startMappedSkyworth(MappedSkyworth &board)
     return prepareSkyworth(panel);
 }
 
+// Owns the retained IOMemoryMaps returned by the GPIO and DPU providers.
+template <typename Map>
+class SkyworthMappings {
+    Map *gpio_ = nullptr;
+    Map *dpu_ = nullptr;
+
+    static bool valid(Map *map, uint64_t physical, size_t minimum)
+    {
+        return map && map->getPhysicalAddress() == physical && map->getLength() >= minimum &&
+               map->getVirtualAddress() && map->getVirtualAddress() % alignof(uint32_t) == 0;
+    }
+
+public:
+    SkyworthMappings() = default;
+    SkyworthMappings(const SkyworthMappings &) = delete;
+    SkyworthMappings &operator=(const SkyworthMappings &) = delete;
+
+    ~SkyworthMappings()
+    {
+        if (dpu_) dpu_->release();
+        if (gpio_) gpio_->release();
+    }
+
+    template <typename Provider>
+    bool attach(Provider &gpio, Provider &dpu, unsigned gpioIndex, unsigned dpuIndex,
+                uint32_t options)
+    {
+        if (gpio_ || dpu_) return false;
+        if (gpio.getResources() != 0 || dpu.getResources() != 0) return false;
+        Map *gpioMap = gpio.mapDeviceMemoryWithIndex(gpioIndex, options);
+        if (!valid(gpioMap, 0x32070000, 0x42c)) {
+            if (gpioMap) gpioMap->release();
+            return false;
+        }
+        Map *dpuMap = dpu.mapDeviceMemoryWithIndex(dpuIndex, options);
+        if (!valid(dpuMap, 0x20300000, 0x200)) {
+            if (dpuMap) dpuMap->release();
+            gpioMap->release();
+            return false;
+        }
+        gpio_ = gpioMap;
+        dpu_ = dpuMap;
+        return true;
+    }
+
+    // Services and their context must remain valid until scanout is stopped.
+    // The owner must stop scanout before releasing either mapping.
+    bool start(const Platform &services, uintptr_t (*lock)(void *),
+               void (*unlock)(void *, uintptr_t), uint32_t color)
+    {
+        if (!gpio_ || !dpu_) return false;
+        MappedSkyworth board{
+            reinterpret_cast<volatile uint32_t *>(gpio_->getVirtualAddress()),
+            static_cast<size_t>(gpio_->getLength()),
+            reinterpret_cast<volatile uint32_t *>(dpu_->getVirtualAddress()),
+            static_cast<size_t>(dpu_->getLength()), color, services, lock, unlock
+        };
+        return startMappedSkyworth(board);
+    }
+};
+
+#if defined(KERNEL)
+bool mapSkyworthProviders(SkyworthMappings<IOMemoryMap> &maps, IOService &gpio,
+                          IOService &dpu, unsigned gpioIndex, unsigned dpuIndex)
+{
+    return maps.attach(gpio, dpu, gpioIndex, dpuIndex, kIOMapAnywhere | kIOMapInhibitCache);
+}
+#endif
+
 } // namespace C21YDisplay
 
 namespace C21YHimax {
@@ -502,6 +575,40 @@ int main()
     assert(startMappedSkyworth(mapped) && spy.supply && spy.packets == 40);
     assert((gpio.registers[0x400 / 4] & 0x30) == 0x30);
     assert(mappedDpu[1] == 1 && mappedDpu[0x58 / 4] == 0xff112233);
+    struct FakeMap {
+        uint64_t physical;
+        uint32_t *address;
+        size_t length;
+        unsigned releases;
+        uint64_t getPhysicalAddress() const { return physical; }
+        uintptr_t getVirtualAddress() const { return reinterpret_cast<uintptr_t>(address); }
+        size_t getLength() const { return length; }
+        void release() { ++releases; }
+    } gpioMap{0x32070000, gpio.registers, sizeof(gpio.registers), 0},
+      dpuMap{0x20400000, mappedDpu, sizeof(mappedDpu), 0};
+    struct FakeProvider {
+        FakeMap *map;
+        int getResources() const { return 0; }
+        FakeMap *mapDeviceMemoryWithIndex(unsigned index, uint32_t options)
+        {
+            assert(index == 0 && options == 42);
+            return map;
+        }
+    } gpioProvider{&gpioMap}, dpuProvider{&dpuMap};
+    {
+        SkyworthMappings<FakeMap> maps;
+        assert(!maps.attach(gpioProvider, dpuProvider, 0, 0, 42));
+        assert(gpioMap.releases == 1 && dpuMap.releases == 1);
+        dpuMap.physical = 0x20300000;
+        assert(maps.attach(gpioProvider, dpuProvider, 0, 0, 42));
+        assert(!maps.attach(gpioProvider, dpuProvider, 0, 0, 42));
+        mappedDpu[1] = 0;
+        spy = Spy{};
+        assert(maps.start(p, mapped.lockGPIO, mapped.unlockGPIO, 0xff556677));
+        assert(mappedDpu[0x58 / 4] == 0xff556677);
+    }
+    assert(gpioMap.releases == 2 && dpuMap.releases == 2);
+    std::puts("PASS: Skyworth provider mapping ownership and physical-address validation");
     std::puts("PASS: Skyworth panel sequence drives GPIO and DPU register windows");
     std::puts("PASS: DPU r4p0 palette scanout and active/secure controller guards");
     std::puts("PASS: Skyworth command ordering and rollback, Himax SPI read framing");
