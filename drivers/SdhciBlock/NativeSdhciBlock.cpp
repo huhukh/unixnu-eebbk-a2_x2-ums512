@@ -95,6 +95,7 @@ constexpr uint32_t kIntTransferComplete = 1U << 1;
 
 constexpr uint32_t kBlockBytes         = 512;
 constexpr uint32_t kCommandDataPresent = 0x003A0000U;  // RESP_48 | CRC | index | data
+constexpr uint32_t kTransferModeWrite  = 0x0001U;      // DMA enable
 constexpr uint32_t kTransferModeRead   = 0x0011U;      // DMA enable + data read
 constexpr uint32_t kDescriptorValid    = 0x23U;        // Valid | Tran | End
 
@@ -178,13 +179,13 @@ public:
     }
     IOReturn reportWriteProtection(bool *value) override
     {
-        *value = true;
+        *value = !writable;
         return kIOReturnSuccess;
     }
-    IOReturn doSynchronizeCache() override { return online ? kIOReturnSuccess : kIOReturnNotReady; }
+    IOReturn doSynchronizeCache() override;
     IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) override
     {
-        return online ? kIOReturnSuccess : kIOReturnNotReady;
+        return doSynchronizeCache();
     }
     IOReturn getWriteCacheState(bool *value) override
     {
@@ -210,6 +211,12 @@ private:
     uint64_t userdataBlocks = 0;       // sectors of the userdata partition
     NativeSdhciBlock *controller = nullptr;
     NativeSdhciBlock *systemOsDevice = nullptr;
+    NativeSdhciBlock *dataDevice = nullptr;
+    uint64_t dataFirstLba = 0;
+    uint64_t dataBlocks = 0;
+    bool writable = false;
+    bool cacheDisabled = false;
+    bool writeFault = false;
     uint64_t systemOsFirstLba = 0;
     uint64_t systemOsBlocks = 0;
     bool windowPublished = false;      // publishing the SHNGROOT OS window
@@ -256,7 +263,8 @@ private:
     bool readGptHeader();
     bool findUserdataPartition();
     bool readRootLayout();
-    bool publishSystemOs();
+    bool publishWindow(NativeSdhciBlock *&device, uint64_t first, uint64_t blocks, bool allowWrites);
+    bool writeDataSector(uint64_t emmcLba, const uint8_t *data);
     const uint8_t *sectorData() const
     {
         return static_cast<const uint8_t *>(transferMemory->getBytesNoCopy());
@@ -357,7 +365,7 @@ bool NativeSdhciBlock::waitCommandIdle(uint32_t milliseconds)
 
 bool NativeSdhciBlock::dataCommand(uint32_t commandIndex, uint64_t argument)
 {
-    if (!ownsDevice || !registers) {
+    if (!ownsDevice || !registers || argument > UINT32_MAX) {
         return false;
     }
     uint32_t *descriptor = static_cast<uint32_t *>(descriptorMemory->getBytesNoCopy());
@@ -368,7 +376,12 @@ bool NativeSdhciBlock::dataCommand(uint32_t commandIndex, uint64_t argument)
     descriptor[2] = static_cast<uint32_t>(transferPhysical >> 32);
     descriptor[3] = 0;
     cacheClean(descriptor, 4 * sizeof(uint32_t));
-    cacheInvalidate(data, kBlockBytes);
+    const bool write = commandIndex == 24;
+    if (write) {
+        cacheClean(data, kBlockBytes);
+    } else {
+        cacheInvalidate(data, kBlockBytes);
+    }
 
     // Stock sdhcr11_prepare_data: select the vendor ADMA engine, ADMA2 with
     // 64-bit descriptors, and clear the vendor bit that forces 32-bit mode.
@@ -401,14 +414,15 @@ bool NativeSdhciBlock::dataCommand(uint32_t commandIndex, uint64_t argument)
     write32(kNormalIntSignal, 0);
     dmaBarrier();
 
-    write32(kTransferMode, ((commandIndex & 0x3FU) << 24) | kCommandDataPresent | kTransferModeRead);
+    write32(kTransferMode, ((commandIndex & 0x3FU) << 24) | kCommandDataPresent |
+              (write ? kTransferModeWrite : kTransferModeRead));
 
     uint32_t pioWords = 0;
     uint32_t pioBuffer[128] = {};
     bool finished = false;
     for (uint32_t spin = 0; spin < 200000; ++spin) {
         const uint32_t status = read32(kNormalIntStatus);
-        if ((status & kIntBufferReadReady) != 0) {
+        if (!write && (status & kIntBufferReadReady) != 0 && (status & kIntError) == 0) {
             if (pioWords < 128) {
                 pioBuffer[pioWords] = read32(kBufferPort);
             }
@@ -436,7 +450,7 @@ bool NativeSdhciBlock::dataCommand(uint32_t commandIndex, uint64_t argument)
     dmaBarrier();
     cacheInvalidate(data, kBlockBytes);
 
-    if (pioWords != 0) {
+    if (!write && pioWords == 128 && finished && (lastStatus & kIntError) == 0) {
         const uint32_t words = (pioWords > 128) ? 128 : pioWords;
         memcpy(data, pioBuffer, words * sizeof(uint32_t));
         return true;
@@ -447,6 +461,22 @@ bool NativeSdhciBlock::dataCommand(uint32_t commandIndex, uint64_t argument)
         IOLog("NativeSdhciBlock: cmd %u lba 0x%llx failed status=0x%08x err=0x%04x adma=0x%02x ps=0x%08x resp=0x%08x\n",
               commandIndex, argument, lastStatus, static_cast<unsigned>(lastError),
               static_cast<unsigned>(lastAdmaError), lastPresentState, response);
+        return false;
+    }
+    // R1 error bits are separate from SDHCI interrupt status.
+    return !write || ((response & 0xFDFFA080U) == 0 && waitCommandIdle(2000));
+}
+
+bool NativeSdhciBlock::writeDataSector(uint64_t emmcLba, const uint8_t *data)
+{
+    if (!cacheDisabled || writeFault || emmcLba < dataFirstLba ||
+        emmcLba - dataFirstLba >= dataBlocks) {
+        return false;
+    }
+    memcpy(transferMemory->getBytesNoCopy(), data, kBlockBytes);
+    if (!dataCommand(24, emmcLba) || !readSector(emmcLba) ||
+        memcmp(sectorData(), data, kBlockBytes) != 0) {
+        writeFault = true;
         return false;
     }
     return true;
@@ -469,6 +499,8 @@ bool NativeSdhciBlock::readExtCsd()
         return false;
     }
     const uint8_t *data = sectorData();
+    // EXT_CSD CACHE_CTRL bit 0 must be clear; this driver cannot flush an enabled card cache.
+    cacheDisabled = (data[33] & 1U) == 0 && (data[179] & 7U) == 0;
     uint32_t sectors = 0;
     memcpy(&sectors, data + 212, sizeof(sectors));
     native_sdhci_ext_csd_sectors = sectors;
@@ -621,7 +653,8 @@ bool NativeSdhciBlock::readRootLayout()
         uint64_t first = 0;
         uint64_t blocks = 0;
     };
-    Window os, systemOs;
+    Window os, systemOs, data;
+    bool unknownEntry = false;
     if (imageBytes / kBlockBytes > userdataBlocks || imageBytes % kBlockBytes != 0) {
         return false;
     }
@@ -634,7 +667,10 @@ bool NativeSdhciBlock::readRootLayout()
             window = &os;
         } else if (strcmp(name, "SystemOS") == 0) {
             window = &systemOs;
+        } else if (strcmp(name, "Data") == 0) {
+            window = &data;
         } else {
+            unknownEntry = true;
             continue;
         }
         uint64_t offset = 0, size = 0;
@@ -643,7 +679,7 @@ bool NativeSdhciBlock::readRootLayout()
         memcpy(&size, entry + 40, sizeof(size));
         memcpy(&blockSize, entry + 48, sizeof(blockSize));
         memcpy(&flags, entry + 52, sizeof(flags));
-        if (window->blocks || blockSize != kBlockBytes || flags != 1 ||
+        if (window->blocks || blockSize != kBlockBytes || flags != (window == &data ? 0U : 1U) ||
             offset < kManifestBytes || offset % kBlockBytes || !size || size % kBlockBytes ||
             offset > imageBytes || size > imageBytes - offset) {
             return false;
@@ -651,8 +687,11 @@ bool NativeSdhciBlock::readRootLayout()
         window->first = offset / kBlockBytes;
         window->blocks = size / kBlockBytes;
     }
-    if (!os.blocks || (systemOs.blocks && os.first < systemOs.first + systemOs.blocks &&
-                        systemOs.first < os.first + os.blocks)) {
+    const auto overlaps = [](const Window &a, const Window &b) {
+        return a.blocks && b.blocks && a.first < b.first + b.blocks && b.first < a.first + a.blocks;
+    };
+    if (!os.blocks || overlaps(os, systemOs) || overlaps(os, data) || overlaps(systemOs, data) ||
+        (data.blocks && (unknownEntry || !systemOs.blocks))) {
         return false;
     }
     partitionFirstLba = userdataFirstLba + os.first;
@@ -661,6 +700,12 @@ bool NativeSdhciBlock::readRootLayout()
         systemOsFirstLba = userdataFirstLba + systemOs.first;
         systemOsBlocks = systemOs.blocks;
     }
+    if (data.blocks && cacheDisabled && native_sdhci_ext_csd_ok &&
+        userdataFirstLba + data.first + data.blocks <= native_sdhci_ext_csd_sectors &&
+        readSector(userdataFirstLba + data.first) && memcmp(sectorData() + 32, "NXSB", 4) == 0) {
+        dataFirstLba = userdataFirstLba + data.first;
+        dataBlocks = data.blocks;
+    }
     windowPublished = true;
     native_sdhci_root_layout = 1;
     native_sdhci_window_base_lba = partitionFirstLba;
@@ -668,7 +713,7 @@ bool NativeSdhciBlock::readRootLayout()
     return true;
 }
 
-bool NativeSdhciBlock::publishSystemOs()
+bool NativeSdhciBlock::publishWindow(NativeSdhciBlock *&device, uint64_t first, uint64_t blocks, bool allowWrites)
 {
     auto *child = new NativeSdhciBlock;
     if (!child) {
@@ -679,14 +724,15 @@ bool NativeSdhciBlock::publishSystemOs()
         return false;
     }
     child->controller = this;
-    child->partitionFirstLba = systemOsFirstLba;
-    child->capacity = systemOsBlocks;
+    child->partitionFirstLba = first;
+    child->capacity = blocks;
+    child->writable = allowWrites;
     if (!child->start(this)) {
         child->detach(this);
         child->release();
         return false;
     }
-    systemOsDevice = child;
+    device = child;
     child->registerService();
     return true;
 }
@@ -776,11 +822,28 @@ bool NativeSdhciBlock::start(IOService *provider)
     native_sdhci_sectors = capacity;
     IOLog("NativeSdhciBlock: block device online, 0x%llx blocks of %u bytes (%s)\n",
           capacity, kBlockBytes, windowPublished ? "OS window" : "userdata partition");
-    if (systemOsBlocks && !publishSystemOs()) {
+    if (systemOsBlocks && !publishWindow(systemOsDevice, systemOsFirstLba, systemOsBlocks, false)) {
         IOLog("NativeSdhciBlock: could not publish SystemOS\n");
+    }
+    if (dataBlocks && !publishWindow(dataDevice, dataFirstLba, dataBlocks, true)) {
+        IOLog("NativeSdhciBlock: could not publish Data\n");
     }
     registerService();
     return true;
+}
+
+IOReturn NativeSdhciBlock::doSynchronizeCache()
+{
+    auto *transport = controller ? controller : this;
+    if (!transport->gate) {
+        return kIOReturnNotReady;
+    }
+    IOLockLock(transport->gate);
+    const bool ready = online && transport->online;
+    const bool synchronized = !writable || (!transport->writeFault && transport->cacheDisabled &&
+                                           transport->waitCommandIdle(2000));
+    IOLockUnlock(transport->gate);
+    return !ready ? kIOReturnNotReady : (synchronized ? kIOReturnSuccess : kIOReturnIOError);
 }
 
 IOReturn NativeSdhciBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
@@ -791,7 +854,8 @@ IOReturn NativeSdhciBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 b
         buffer->getLength() < count * kBlockBytes) {
         return kIOReturnBadArgument;
     }
-    if (buffer->getDirection() != kIODirectionIn) {
+    const bool write = buffer->getDirection() == kIODirectionOut;
+    if (write ? !writable : buffer->getDirection() != kIODirectionIn) {
         return kIOReturnNotWritable;
     }
     uint64_t actual = 0;
@@ -802,7 +866,18 @@ IOReturn NativeSdhciBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 b
         result = kIOReturnNotReady;
     }
     while (result == kIOReturnSuccess && actual < count * kBlockBytes) {
-        if (!transport->readSector(partitionFirstLba + block + actual / kBlockBytes)) {
+        const uint64_t lba = partitionFirstLba + block + actual / kBlockBytes;
+        uint8_t writeBuffer[kBlockBytes];
+        if (write) {
+            if (buffer->readBytes(actual, writeBuffer, kBlockBytes) != kBlockBytes ||
+                !transport->writeDataSector(lba, writeBuffer)) {
+                result = kIOReturnIOError;
+                break;
+            }
+            actual += kBlockBytes;
+            continue;
+        }
+        if (!transport->readSector(lba)) {
             result = kIOReturnIOError;
             break;
         }
@@ -833,6 +908,11 @@ void NativeSdhciBlock::stop(IOService *provider)
         systemOsDevice->terminate(kIOServiceSynchronous);
         systemOsDevice->release();
         systemOsDevice = nullptr;
+    }
+    if (dataDevice) {
+        dataDevice->terminate(kIOServiceSynchronous);
+        dataDevice->release();
+        dataDevice = nullptr;
     }
     IOBlockStorageDevice::stop(provider);
 }
