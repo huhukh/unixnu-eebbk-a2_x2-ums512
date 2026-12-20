@@ -710,7 +710,7 @@ jobs:
               return counts
 
 
-          def inspect_object_slots(candidate, report, prelink, emit):
+          def inspect_object_slots(candidate, original, report, prelink, emit):
               """Record nominal dispatch candidates without assuming an exact runtime type."""
               from bisect import bisect_right
 
@@ -718,6 +718,14 @@ jobs:
               segments = image["segments"]
               exports = prelink.exports(candidate, image)
               by_name = {name: addr for addr, names in exports.items() for name in names}
+              stock = prelink.macho(original)
+              stock_exports = prelink.exports(original, stock)
+              stock_tables = {}
+              for address, names in stock_exports.items():
+                  for symbol in names:
+                      if symbol.startswith("__ZTV"):
+                          stock_tables.setdefault(symbol, set()).add(address)
+              stock_boundaries = sorted(stock_exports)
               boundaries = sorted(exports)
               fixups = {item["new_site"]: item["new_target"] for item in report["bindings"]}
               factories = {
@@ -729,6 +737,7 @@ jobs:
                   "__ZN8OSString11withCStringEPKc": "8OSString",
                   "__ZN6OSData9withBytesEPKvj": "6OSData",
               }
+              compared_slots = set()
               cast = "__ZN15OSMetaClassBase12safeMetaCastEPKS_PK11OSMetaClass"
               counts = Counter()
 
@@ -770,7 +779,13 @@ jobs:
                   if name == cast:
                       counts["safe_metacast"] += 1
                       meta = site.get("x1_candidate")
+                      if meta is None:
+                          counts["cast_argument_unresolved"] += 1
+                          continue
                       symbols = exports.get(meta, [])
+                      if not symbols:
+                          counts["cast_argument_without_symbol"] += 1
+                          continue
                       if len(symbols) == 1 and symbols[0].startswith("__ZN") and symbols[0].endswith("10gMetaClassE"):
                           nominal = symbols[0][4:-len("10gMetaClassE")]
                       else:
@@ -796,6 +811,40 @@ jobs:
                   site["nominal_target"] = pointer[0]
                   site["target_symbols"] = exports.get(pointer[0], [])
                   counts["executable_nominal_slot"] += 1
+                  originals = stock_tables.get("__ZTV" + nominal, set())
+                  if len(originals) != 1:
+                      counts["stock_table_unresolved"] += 1
+                      continue
+                  original_table, = originals
+                  original_slot = original_table + 16 + delta
+                  limit = bisect_right(stock_boundaries, original_table)
+                  if limit == len(stock_boundaries) or original_slot + 8 > stock_boundaries[limit]:
+                      counts["stock_slot_outside_bound"] += 1
+                      continue
+                  off = prelink.backed_offset(stock["segments"], original_table, 24 + delta, len(original))
+                  if struct.unpack_from("<QQ", original, off) != (0, 0):
+                      counts["stock_header_unrecognized"] += 1
+                      continue
+                  stock_target, = struct.unpack_from("<Q", original, off + 16 + delta)
+                  site["stock_slot"] = original_slot
+                  site["stock_target"] = stock_target
+                  stock_names = stock_exports.get(stock_target, [])
+                  site["stock_target_symbols"] = stock_names
+                  if not stock_names or not site["target_symbols"]:
+                      counts["symbol_unavailable"] += 1
+                      continue
+                  if not set(stock_names).intersection(site["target_symbols"]):
+                      counts["slot_symbol_mismatch"] += 1
+                      continue
+                  if stock_target % 4 or not any(
+                          seg["initprot"] & 4 and seg["va"] <= stock_target
+                          and stock_target + 4 <= seg["va"] + min(seg["size"], seg["filesize"])
+                          for seg in stock["segments"]):
+                      counts["stock_target_invalid"] += 1
+                      continue
+                  compared_slots.add((original_slot, slot))
+                  counts["matching_slot_symbol"] += 1
+              counts["unique_matched_slots"] = len(compared_slots)
               return dict(counts)
 
 
@@ -859,10 +908,13 @@ jobs:
               print(f"Call and register audit: {dict(audit)}", flush=True)
               bindings = json.loads(args.bindings.read_text(encoding="utf-8"))
               verify_code_and_storage(candidate, original, report, bindings, native_prelink, emit_prelink)
-              slots = inspect_object_slots(candidate, report, native_prelink, emit_prelink)
+              slots = inspect_object_slots(candidate, original, report, native_prelink, emit_prelink)
               print(f"Nominal object dispatch: {slots}", flush=True)
               qualification = qualify_prelink(report, audit)
               qualification["nominal_dispatch"] = slots
+              if slots.get("slot_symbol_mismatch") or slots.get("stock_target_invalid"):
+                  qualification["abi_qualified"] = False
+                  qualification["loadable"] = False
               report["c21y_validation"] = qualification
               for key in ("instruction_relocation_complete", "abi_qualified", "loadable"):
                   report[key] = qualification[key]
