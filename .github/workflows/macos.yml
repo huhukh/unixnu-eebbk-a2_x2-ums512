@@ -370,7 +370,19 @@ jobs:
               print(f"Linked storage ABI symbols verified: {len(expected)}")
 
 
-          def audit_call_boundaries(candidate, original, report, prelink, emit):
+          def constructor_slots(candidate, original, report, prelink):
+              old = prelink.exports(original, prelink.macho(original))
+              new = prelink.exports(candidate, prelink.macho(candidate))
+              constructors = {
+                  "__ZN11OSMetaClassC2EPKcPKS_j",
+                  "__ZN11OSMetaClassC2EPKcPKS_jPP4zoneS1_19zone_create_flags_t",
+              }
+              return {entry["new_site"] for entry in report["bindings"]
+                      if entry["kind"] == "kernel" and constructors.intersection(
+                          old.get(entry["target"], ())).intersection(new.get(entry["new_target"], ()))}
+
+
+          def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots=()):
               """Record statically provable call and adjacent ADRP/ADD constraints."""
               source = prelink.macho(original)["segments"]
               destination = prelink.macho(candidate)["segments"]
@@ -410,11 +422,67 @@ jobs:
                       return True
                   return word & 0x7f800000 == 0x29000000 and (word >> 10) & 31 != tracked
 
+              def independent_alu(word, tracked):
+                  # Logical immediates, bitfields, extracts, conditional select
+                  # and multiply-add write only Rd (including its W alias).
+                  if word & 31 == tracked:
+                      return False
+                  return (word & 0x1f800000 in (0x12000000, 0x13000000, 0x13800000)
+                          or word & 0x3fe00800 == 0x1a800000
+                          or word & 0x7fe00000 == 0x1b000000)
+
               def conditional_branch(word):
                   return (word & 0xff000010 == 0x54000000
                           or word & 0x7e000000 in (0x34000000, 0x36000000))
 
               object_sites = []
+              classes = {}
+              stub_cache = {}
+
+              def is_constructor(target):
+                  if not ctor_slots:
+                      return False
+                  if target not in stub_cache:
+                      stub_cache[target] = False
+                      try:
+                          pos = prelink.backed_offset(destination, target, 12, len(candidate))
+                      except ValueError:
+                          return False
+                      adrp, ldr, br = struct.unpack_from("<III", candidate, pos)
+                      if (adrp & 0x9f00001f == 0x90000010 and ldr & 0xffc003ff == 0xf9400210
+                              and br == 0xd61f0200):
+                          page, _ = emit.pc_relative_target(adrp, target)
+                          stub_cache[target] = page + ((ldr >> 10) & 4095) * 8 in ctor_slots
+                  return stub_cache[target]
+
+              def record_constructor(blob, address, index, literals):
+                  # Only accept local address materializations, never values
+                  # inferred across another call or control-flow boundary.
+                  start = max(0, index - 16 * 4)
+                  for pos in range(index - 4, start - 1, -4):
+                      insn, = struct.unpack_from("<I", blob, pos)
+                      if conditional_branch(insn) or insn & 0x7c000000 == 0x14000000 or insn & 0xfe000000 == 0xd6000000:
+                          start = pos + 4
+                          break
+                  block = blob[start:index]
+                  meta, kind = trace_call(block, address + start, len(block), 0, literals, argument=True)
+                  string, source_kind = trace_call(block, address + start, len(block), 1, literals, argument=True)
+                  if kind != "computed" or source_kind != "computed":
+                      return
+                  if not any(seg["va"] <= meta < seg["va"] + seg["size"]
+                             and seg["initprot"] & 2 for seg in destination):
+                      return
+                  try:
+                      off = prelink.backed_offset(destination, string, 128, len(candidate))
+                      old = prelink.backed_offset(source, string - slide, 128, len(original))
+                  except ValueError:
+                      return
+                  data, terminator, _ = candidate[off:off + 128].partition(b"\0")
+                  if not terminator or not data.isascii() or not data.replace(b"_", b"a").isalnum():
+                      return
+                  if original[old:old + len(data) + 1] != data + b"\0":
+                      return
+                  classes.setdefault(meta, set()).add(data.decode("ascii"))
 
               def trace_call(blob, address, index, register, literals, argument=False):
                   """Resolve one straight-line path, stopping at unknown definitions."""
@@ -487,7 +555,8 @@ jobs:
                           continue
                       elif insn & 0x7fc00000 == 0x29400000 and register not in (rd, (insn >> 10) & 31):
                           continue
-                      elif insn == 0xd503201f or independent_memory(insn, register):
+                      elif (insn == 0xd503201f or independent_memory(insn, register)
+                            or independent_alu(insn, register) or insn & 0x3fe00410 == 0x3a400000):
                           continue
                       elif rd != register and (
                               insn & 0x7fe0ffe0 == 0x2a0003e0
@@ -557,6 +626,8 @@ jobs:
                       if word & 0xfc000000 == 0x94000000:
                           target, _ = emit.pc_relative_target(word, pc + slide)
                           require_executable(pc + slide, target)
+                          if is_constructor(target):
+                              record_constructor(blob, address, index, literals)
                           if any(start + slide <= target < start + slide + length
                                  for _, start, length in code_ranges):
                               counts["direct_call_into_selected_code"] += 1
@@ -661,7 +732,9 @@ jobs:
                                       next_word & 31, (next_word >> 5) & 31,
                                       (next_word >> 10) & 31, (next_word >> 16) & 31)
                               )
-                              if not (next_word == 0xd503201f or writes_other_register or alu_other
+                              bitfield_other = (next_word & 0x1f800000 in (0x13000000, 0x13800000)
+                                                and destination_register not in (next_word & 31, (next_word >> 5) & 31))
+                              if not (next_word == 0xd503201f or writes_other_register or alu_other or bitfield_other
                                       or simd_duplicate or independent_multiply or flag_compare
                                       or independent_writeback or vector_writeback
                                       or independent_select or independent_logical or independent_indexed
@@ -719,6 +792,8 @@ jobs:
                           region = "mapped" if mapped else "unmapped"
                           key = f"{scope}_adrp_{operation}_{region}"
                           counts[key] += 1
+              report["c21y_class_names"] = {str(addr): next(iter(names)) for addr, names in classes.items()
+                                              if len(names) == 1}
               report["c21y_object_sites"] = object_sites
               return counts
 
@@ -825,7 +900,12 @@ jobs:
                           site["metaclass_symbol"] = expected
                           counts["cast_global_matched"] += 1
                       if not symbols:
-                          counts["cast_argument_without_symbol"] += 1
+                          class_name = report.get("c21y_class_names", {}).get(str(meta))
+                          if class_name:
+                              site["cast_class"] = class_name
+                              counts["cast_constructor_name"] += 1
+                          else:
+                              counts["cast_argument_without_symbol"] += 1
                           continue
                       if len(symbols) == 1 and symbols[0].startswith("__ZN") and symbols[0].endswith("10gMetaClassE"):
                           nominal = symbols[0][4:-len("10gMetaClassE")]
@@ -945,7 +1025,8 @@ jobs:
                   report, spec["roots"], native_prelink,
               )
               print(f"Static pointer fixups verified: {sum(counts.values())} ({dict(counts)})")
-              audit = audit_call_boundaries(candidate, original, report, native_prelink, emit_prelink)
+              ctors = constructor_slots(candidate, original, report, native_prelink)
+              audit = audit_call_boundaries(candidate, original, report, native_prelink, emit_prelink, ctors)
               print(f"Call and register audit: {dict(audit)}", flush=True)
               bindings = json.loads(args.bindings.read_text(encoding="utf-8"))
               verify_code_and_storage(candidate, original, report, bindings, native_prelink, emit_prelink)
