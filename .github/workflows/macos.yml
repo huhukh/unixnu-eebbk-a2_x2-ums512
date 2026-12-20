@@ -401,6 +401,17 @@ jobs:
                                           for start, end in executable):
                       raise ValueError(f"Call at {pc:#x} targets non-executable or unbacked address {target:#x}")
 
+              def independent_memory(word, tracked):
+                  """Recognize integer accesses without writeback or tracked operands."""
+                  if (word >> 5) & 31 == tracked or word & 31 == tracked:
+                      return False
+                  kind = word & 0x3fc00000
+                  if kind in (0x39000000, 0x39400000) or word & 0xffc00000 == 0xb9800000:
+                      return True
+                  if word & 0x3fe00c00 in (0x38000000, 0x38400000):
+                      return True
+                  return word & 0x7f800000 == 0x29000000 and (word >> 10) & 31 != tracked
+
               for name, address, size in code_ranges:
                   offset = prelink.backed_offset(destination, address + slide, size, len(candidate))
                   blob = candidate[offset:offset + size]
@@ -450,7 +461,7 @@ jobs:
                                   if not instruction & (1 << 31) or source_register == 31:
                                       break
                                   target_register = source_register
-                              elif instruction != 0xd503201f and not (
+                              elif instruction != 0xd503201f and not independent_memory(instruction, target_register) and not (
                                       output_register != target_register
                                       and (mov or instruction & 0x7f800000 in (
                                           0x12800000, 0x52800000, 0x72800000)
@@ -531,7 +542,8 @@ jobs:
                               )
                               if not (next_word == 0xd503201f or writes_other_register
                                       or writes_other_address or copies_to_other_register
-                                      or arithmetic_on_other_register or conditional_fallthrough):
+                                      or arithmetic_on_other_register or conditional_fallthrough
+                                      or independent_memory(next_word, destination_register)):
                                   break
                               use_index += 4
                           if use_index + 4 > size or any(
