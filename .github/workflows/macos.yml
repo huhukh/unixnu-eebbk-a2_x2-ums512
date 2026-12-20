@@ -383,6 +383,43 @@ jobs:
                           old.get(entry["target"], ())).intersection(new.get(entry["new_target"], ()))}
 
 
+          def verify_br_stub(blob, index, pc, slide, incoming, literals, candidate, original,
+                             destination, source, bindings, ranges, prelink, exports):
+              """Prove a fixed ARM64 X16 stub destination, separately from its ABI."""
+              if index < 8 or pc in incoming or pc - 4 in incoming:
+                  return None
+              page, load, branch = struct.unpack_from("<III", blob, index - 8)
+              if (page & 0x9f00001f != 0x90000010 or load & 0xffc003ff != 0xf9400210
+                      or branch != 0xd61f0200 or any(lo < pc + 4 and pc - 8 < hi for lo, hi in literals)):
+                  return None
+              pages = (((page >> 5) & 0x7ffff) << 2) | ((page >> 29) & 3)
+              delta = (((pages ^ 0x100000) - 0x100000) << 12) + ((load >> 10) & 4095) * 8
+              slot = ((pc - 8) & ~4095) + delta
+              relocated = ((pc + slide - 8) & ~4095) + delta
+              b = bindings.get(relocated)
+              if (not b or b["site"] != slot or slot + slide != relocated
+                      or not any(seg["initprot"] == 1 and seg["va"] <= relocated <= seg["va"] + seg["filesize"] - 8
+                                 for seg in destination)):
+                  return None
+              for data, segments, site, target in ((original, source, slot, b["target"]),
+                                                   (candidate, destination, relocated, b["new_target"])):
+                  off = prelink.backed_offset(segments, site, 8, len(data))
+                  if struct.unpack_from("<Q", data, off)[0] != target:
+                      raise ValueError(f"Stub binding differs from bytes at {site:#x}")
+                  if target % 4 or not any(seg["initprot"] & 4 and seg["va"] <= target <= seg["va"] + seg["filesize"] - 4
+                                           for seg in segments):
+                      return None
+              if b["kind"] == "component":
+                  if (b["new_target"] == b["target"] + slide and
+                          any(start <= b["target"] <= start + n - 4 for _, start, n in ranges)):
+                      return "component"
+              elif b["kind"] == "kernel":
+                  old, new = exports()
+                  if set(old.get(b["target"], ())).intersection(new.get(b["new_target"], ())):
+                      return "kernel"
+              return None
+
+
           def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots=()):
               """Record statically provable call and adjacent ADRP/ADD constraints."""
               source = prelink.macho(original)["segments"]
@@ -401,6 +438,22 @@ jobs:
                   for segment in prelink.macho(original, header)["segments"]:
                       if segment["name"] == "__TEXT_EXEC" and segment["filesize"]:
                           code_ranges.append((name, segment["va"], segment["filesize"]))
+
+              bound_sites = {b["new_site"]: b for b in report["bindings"]}
+              export_pair = []
+              def stub_exports():
+                  if not export_pair:
+                      export_pair.extend(prelink.exports(data, prelink.macho(data)) for data in (original, candidate))
+                  return export_pair
+
+              incoming = set()
+              for module, va, length in code_ranges:
+                  off = prelink.backed_offset(destination, va + slide, length, len(candidate))
+                  for pos in range(0, length - 3, 4):
+                      insn, = struct.unpack_from("<I", candidate, off + pos)
+                      if (insn & 0x7c000000 == 0x14000000 or insn & 0xff000010 == 0x54000000
+                              or insn & 0x7e000000 in (0x34000000, 0x36000000)):
+                          incoming.add(emit.pc_relative_target(insn, va + pos)[0])
 
               fixups = {binding["new_site"]: binding["new_target"] for binding in report["bindings"]}
               counts = Counter()
@@ -531,7 +584,7 @@ jobs:
                           continue
                       target, _ = emit.pc_relative_target(word, address + pos)
                       sources.setdefault(target - address, []).append(pos)
-                  # Recognize a bounded byte-indexed, signed 32-bit relative switch.
+                  # Recognize bounded relative switches with signed words or scaled bytes.
                   # Verify the range guard, index preservation, local table and all
                   # destinations before adding any predecessor to the graph.
                   switches = {}
@@ -541,34 +594,53 @@ jobs:
                           continue
                       page, add, adr, load, combine = struct.unpack_from("<5I", blob, end - 20)
                       target, base, idx, tmp = (br >> 5) & 31, page & 31, (load >> 16) & 31, load & 31
+                      compact = load & 0xffe0ffe0 == (0x38606800 | base << 5)
+                      scale = 4 if compact else 1
+                      width = 1 if compact else 4
                       if (len({target, base, idx, tmp, 31}) != 5
                               or page & 0x9f000000 != 0x90000000
                               or add & 0xffc003ff != (0x91000000 | base << 5 | base)
-                              or adr != (0x10000000 | target)
-                              or load & 0xffe0ffe0 != (0xb8a07800 | base << 5)
-                              or combine != (0x8b000000 | tmp << 16 | target << 5 | target)):
+                              or adr != ((0x10000080 if compact else 0x10000000) | target)
+                              or (not compact and load & 0xffe0ffe0 != (0xb8a07800 | base << 5))
+                              or combine != ((0x8b000800 if compact else 0x8b000000) | tmp << 16 | target << 5 | target)):
                           continue
                       table = emit.pc_relative_target(page, address + end - 20)[0] + ((add >> 10) & 4095) - address
-                      if table % 4 or table < 0:
+                      if table % width or (not compact and table < 0):
                           continue
                       for pos in range(end - 24, max(7, end - 256), -4):
                           op, = struct.unpack_from("<I", blob, pos)
                           if op & 0xff00001f == 0x54000008:
                               byte, cmp = struct.unpack_from("<II", blob, pos - 8)
                               bound = (cmp >> 10) & 4095
-                              if (byte & 0xffc0001f != 0x39400000 | idx
+                              zero_extended = (byte & 31 == idx and (byte & 0xffc00000 in
+                                               (0x39400000, 0xb9400000, 0x79400000, 0x51000000, 0x11000000)
+                                               or byte & 0xffe0ffe0 == 0x2a0003e0))
+                              if (not zero_extended
                                       or cmp & 0xffc003ff != (0x7100001f | idx << 5)
-                                      or bound > 255 or table + 4 * (bound + 1) > len(blob)
+                                      or bound > 255 or (not compact and table + 4 * (bound + 1) > len(blob))
+                                      or any(address + i in incoming for i in range(pos - 4, end + 4, 4))
                                       or pos - 4 in sources or pos in sources
                                       or any(i in sources for i in range(pos + 4, end + 4, 4))
                                       or any(lo < address + end + 4 and address + pos - 8 < hi for lo, hi in literals)):
                                   break
                               default = emit.pc_relative_target(op, address + pos)[0] - address
-                              offsets = struct.unpack_from(f"<{bound+1}i", blob, table)
-                              targets = {end - 12 + delta for delta in offsets}
+                              if compact:
+                                  old_va, new_va = address + table, address + table + slide
+                                  if not any(seg["initprot"] == 1 and seg["va"] <= new_va
+                                             and new_va + bound < seg["va"] + seg["filesize"] for seg in destination):
+                                      break
+                                  old_at = prelink.backed_offset(source, old_va, bound + 1, len(original))
+                                  new_at = prelink.backed_offset(destination, new_va, bound + 1, len(candidate))
+                                  offsets = candidate[new_at:new_at + bound + 1]
+                                  if len(offsets) != bound + 1 or offsets != original[old_at:old_at + bound + 1]:
+                                      break
+                              else:
+                                  offsets = struct.unpack_from(f"<{bound+1}i", blob, table)
+                              anchor = end + 4 if compact else end - 12
+                              targets = {anchor + scale * delta for delta in offsets}
                               if not all(0 <= t <= len(blob) - 4 and t % 4 == 0
                                          and not pos - 4 <= t <= end
-                                         and not table <= t < table + 4 * (bound + 1)
+                                         and not table <= t < table + width * (bound + 1)
                                          and not any(lo <= address + t < hi for lo, hi in literals)
                                          for t in targets | {default}):
                                   break
@@ -925,16 +997,23 @@ jobs:
                   literals = [(r["va"], r["va"] + r["size"]) for r in report["known_inline_data"]
                               if r["module"] == name]
                   sources, switches = branch_sources(blob, address, literals)
+                  incoming.update(address + t for targets in switches.values() for t in targets)
                   for index in range(0, size - 3, 4):
                       pc = address + index
                       if any(start <= pc < end for start, end in literals):
                           continue
                       word, = struct.unpack_from("<I", blob, index)
                       if word & 0xfffffc1f == 0xd61f0000:
+                          counts["br_total"] += 1
                           if index in switches:
                               counts["bounded_switch_sites"] += 1
                           else:
-                              counts["indirect_branches_pending"] += 1
+                              kind = verify_br_stub(blob, index, pc, slide, incoming, literals, candidate, original,
+                                                    destination, source, bound_sites, code_ranges, prelink, stub_exports)
+                              if kind is None:
+                                  counts["indirect_branches_pending"] += 1
+                              else:
+                                  counts[f"br_stub_{kind}"] += 1
                       if word & 0xfc000000 == 0x94000000:
                           counts["direct_calls"] += 1
                           target, _ = emit.pc_relative_target(word, pc + slide)
@@ -1375,6 +1454,9 @@ jobs:
                       and static_fixups == len(report["bindings"]) > 0 and audit["adrp_total"] > 0
                       and audit["direct_calls"] > 0 and calls > 0):
                   raise ValueError("Missing mandatory C21Y input coverage")
+              if audit["br_total"] != sum(audit[k] for k in (
+                      "bounded_switch_sites", "br_stub_component", "br_stub_kernel", "indirect_branches_pending")):
+                  raise ValueError("Indirect branch coverage inconsistent")
               # Split paths and indirect jumps are not settled by a mapped first use.
               flow = (pending == unmapped == audit["adrp_alternate_edge_pending"] == 0
                       and audit["indirect_branches_pending"] == 0)
@@ -1391,6 +1473,7 @@ jobs:
               # address. A vtable symbol or an executable target alone cannot prove ABI.
               abi = (pairs == tracked == calls and not unresolved_slots
                      and audit["direct_call_outside_known_code"] == audit["indirect_branches_pending"] == 0
+                     and audit["br_stub_kernel"] == 0  # Matching exports alone do not prove kernel ABI.
                      and slots.get("matching_slot_symbol", 0) == slots.get("nominal_type", 0) > 0
                      and slots.get("safe_metacast", 0) > 0)
               return {
@@ -1398,6 +1481,8 @@ jobs:
                   "register_dataflow_qualified": flow,
                   "adrp_split_paths_pending": audit["adrp_alternate_edge_pending"],
                   "indirect_branches_pending": audit["indirect_branches_pending"],
+                  "br_component_targets": audit["br_stub_component"],
+                  "br_kernel_targets_abi_pending": audit["br_stub_kernel"],
                   "direct_abi_pending": audit["direct_call_outside_known_code"],
                   "indirect_abi_pending": calls - pairs, "slot_blockers": unresolved_slots,
                   "adrp_pending": pending, "unmapped": unmapped,
