@@ -455,6 +455,81 @@ jobs:
               return None
 
 
+          def unchanged_blr_chain(blob, index, address, target, incoming, literals, ranges, slide,
+                                  original, candidate, source, destination, bindings, prelink, emit):
+              """Reconstruct the same local caller-to-component edge in both images."""
+              if not any(start <= target - slide <= start + size - 4 for _, start, size in ranges):
+                  return False
+              if target & 3 or any(lo <= target - slide < hi for lo, hi in literals):
+                  return False
+              call, = struct.unpack_from("<I", blob, index)
+              reg = (call >> 5) & 31
+              if reg == 31 or call & 0xfffffc1f != 0xd63f0000:
+                  return False
+              steps = []
+              for pos in range(index - 4, max(-1, index - 68), -4):
+                  pc = address + pos
+                  if pc + 4 in incoming or any(lo <= pc < hi for lo, hi in literals):
+                      return False
+                  insn, = struct.unpack_from("<I", blob, pos)
+                  rd, rn = insn & 31, (insn >> 5) & 31
+                  if insn == 0xd503201f:
+                      continue
+                  if insn & 0x1f000000 == 0x10000000:
+                      if rd != reg:
+                          continue
+                      old = emit.pc_relative_target(insn, pc)[0]
+                      new = emit.pc_relative_target(insn, pc + slide)[0]
+                      if old + slide != new:
+                          return False
+                      for load, delta in reversed(steps):
+                          old += delta
+                          new += delta
+                          if not load:
+                              continue
+                          b = bindings.get(new)
+                          if (new % 8 or not b or b.get("site") != old or b.get("kind") != "component"
+                                  or b["target"] + slide != b["new_target"]):
+                              return False
+                          for data, segments, va, ptr in ((original, source, old, b["target"]),
+                                                           (candidate, destination, new, b["new_target"])):
+                              if not any(seg["initprot"] == 1 and seg["va"] <= va <= seg["va"] + seg["filesize"] - 8
+                                         for seg in segments):
+                                  return False
+                              offset = prelink.backed_offset(segments, va, 8, len(data))
+                              if struct.unpack_from("<Q", data, offset)[0] != ptr:
+                                  return False
+                          old, new = b["target"], b["new_target"]
+                      if old + slide != new or new != target:
+                          return False
+                      # Full executable equality is mandatory in verify_code_and_storage.
+                      length = index + 4 - pos
+                      off = prelink.backed_offset(source, pc, length, len(original))
+                      return original[off:off + length] == blob[pos:index + 4]
+                  if insn & 0xffe0ffe0 == 0xaa0003e0:
+                      if rd == reg:
+                          reg = (insn >> 16) & 31
+                  elif insn & 0xff800000 == 0x91000000 or insn & 0xffc00000 == 0xf9400000:
+                      if rd == reg:
+                          load = insn & 0xffc00000 == 0xf9400000
+                          shift = 3 if load else (12 if insn & (1 << 22) else 0)
+                          steps.append((load, ((insn >> 10) & 4095) << shift))
+                          reg = rn
+                  elif insn & 0xffe00c00 == 0xf8400000:
+                      if rd == reg:
+                          steps.append((True, ((((insn >> 12) & 511) ^ 256) - 256)))
+                          reg = rn
+                  elif insn & 0x3fc00000 == 0x39000000 or insn & 0x7fc00000 == 0x29000000:
+                      # Integer stores with no write-back cannot modify a GPR or a
+                      # pointer slot already required to be mapped read-only.
+                      continue
+                  elif rd == reg or insn & 0x7f800000 not in (0x12800000, 0x52800000, 0x72800000):
+                      return False
+                  if reg == 31:
+                      return False
+              return False
+
+
           def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots=()):
               """Record statically provable call and adjacent ADRP/ADD constraints."""
               source = prelink.macho(original)["segments"]
@@ -481,6 +556,7 @@ jobs:
                       export_pair.extend(prelink.exports(data, prelink.macho(data)) for data in (original, candidate))
                   return export_pair
 
+              all_literals = [(entry["va"], entry["va"] + entry["size"]) for entry in report["known_inline_data"]]
               incoming = set()
               for module, va, length in code_ranges:
                   off = prelink.backed_offset(destination, va + slide, length, len(candidate))
@@ -814,7 +890,7 @@ jobs:
                   stack_offset = spill
                   stop = "window_limit"
                   stop_pc = None
-                  for pos, insn in backward_path(blob, address, index, sources if argument else None, literals):
+                  for pos, insn in backward_path(blob, address, index, sources, literals):
                       if any(start <= address + pos < end for start, end in literals):
                           stop = "inline_data"
                           break
@@ -1128,16 +1204,8 @@ jobs:
                           if target is None:
                               counts[f"unresolved_blr_{kind}"] += 1
                               continue
-                          # Only an immediately dominating ADR to preserved component
-                          # code is eligible for static ABI equivalence. The byte and
-                          # PC-relative checks in verify_code_and_storage are mandatory.
-                          if (index >= 4 and index not in sources
-                                  and not any(lo <= pc - 4 < hi for lo, hi in literals)
-                                  and previous & 0x9f000000 == 0x10000000
-                                  and previous & 31 == (word >> 5) & 31
-                                  and emit.pc_relative_target(previous, pc - 4)[0] + slide == target
-                                  and any(start <= target - slide < start + length
-                                          for _, start, length in code_ranges)):
+                          if unchanged_blr_chain(blob, index, address, target, incoming, all_literals, code_ranges,
+                                                 slide, original, candidate, source, destination, bound_sites, prelink, emit):
                               counts["indirect_unchanged_pair"] += 1
                           if kind in ("literal", "computed"):
                               require_executable(pc + slide, target)
@@ -1582,6 +1650,7 @@ jobs:
                   "br_component_targets": audit["br_stub_component"],
                   "br_kernel_targets_abi_pending": audit["br_stub_kernel"],
                   "direct_abi_pending": audit["direct_call_outside_known_code"],
+                  "unchanged_blr_pairs": pairs,
                   "indirect_abi_pending": calls - pairs, "slot_blockers": unresolved_slots,
                   "adrp_pending": pending, "unmapped": unmapped,
                   "indirect_calls": calls, "fallthrough_targets": tracked,
