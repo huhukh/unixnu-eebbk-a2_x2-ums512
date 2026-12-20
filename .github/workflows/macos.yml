@@ -65,7 +65,8 @@ jobs:
     timeout-minutes: 360
     env:
       UNIXNU_IPSW: ${{ inputs.ipsw_url }}
-      UNIXNU_UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id }}
+      UNIXNU_UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id || '0x8015' }}
+      BUILD_PAYLOAD: ${{ (github.event_name == 'push' && github.ref_name == 'ci/c21y-20f66-prelink') || contains(inputs.steps, 'payload') }}
     steps:
       - name: Check out the device repository
         uses: actions/checkout@v4
@@ -189,9 +190,6 @@ jobs:
         run: |
           set -eux
           export HOMEBREW_NO_AUTO_UPDATE=1
-          if [[ '${{ inputs.steps }}' == *payload* ]]; then
-            command -v mformat || brew install mtools
-          fi
           command -v dtc || brew install dtc
           command -v unifdef || brew install unifdef
           LLVM_BIN="$(brew --prefix llvm@20)/bin"
@@ -700,10 +698,11 @@ jobs:
           python3 "$GITHUB_WORKSPACE/device/scripts/patch-bringup-kernel.py" --allow-missing-amfi "$KERNEL"
 
       - name: Build payload
-        if: contains(inputs.steps, 'payload')
+        if: ${{ success() && env.BUILD_PAYLOAD == 'true' && !inputs.skip_bindings_check }}
         working-directory: UniXNU
         run: |
           set -euxo pipefail
+          command -v mformat || HOMEBREW_NO_AUTO_UPDATE=1 brew install mtools
           ./unixnu build payload 2>&1 | tee "$GITHUB_WORKSPACE/payload.log"
 
       - name: Report artifacts
@@ -727,7 +726,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify the boot image would fit the 35 MiB boot partition
-        if: always() && contains(inputs.steps, 'payload')
+        if: ${{ success() && env.BUILD_PAYLOAD == 'true' && !inputs.skip_bindings_check }}
         run: |
           set -eux
           WORK=$(ls -d UniXNU/out/*/*/* 2>/dev/null | head -n 1 || true)
