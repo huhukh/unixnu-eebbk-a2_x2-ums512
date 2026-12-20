@@ -80,7 +80,24 @@ jobs:
           git -C UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
           git -C UniXNU fetch -q --depth 1 origin 0e5f6834c7f179bb08dc6ac98b8b6d20cfe0a3a5
           git -C UniXNU checkout -q --detach FETCH_HEAD
-          git -C UniXNU submodule update --init --recursive --depth 1
+          python3 - <<'PY'
+          import subprocess
+          import time
+
+          def update_pinned_submodules():
+              command = ["git", "-C", "UniXNU", "submodule", "update", "--init", "--recursive", "--depth", "1"]
+              for attempt in range(3):
+                  try:
+                      subprocess.run(command, check=True)
+                      return
+                  except subprocess.CalledProcessError as exc:
+                      if attempt == 2 or exc.returncode not in (1, 128):
+                          raise
+                      print(f"Retrying pinned submodule checkout after exit {exc.returncode}", flush=True)
+                      time.sleep(15 * (attempt + 1))
+
+          update_pinned_submodules()
+          PY
           test -f UniXNU/scripts/unixnu/cli.py
           test -f UniXNU/package/UniXNUPkg/Application/UniXNU/UniXNU.inf
           du -sh UniXNU
