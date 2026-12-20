@@ -430,6 +430,8 @@ jobs:
                               counts["direct_call_outside_known_code"] += 1
                       elif word & 0xfffffc1f == 0xd63f0000:
                           counts["indirect_call_requires_target_analysis"] += 1
+                          if (word >> 5) & 31 == 31:
+                              raise ValueError(f"Invalid BLR register at {pc + slide:#x}")
                           if index >= 4:
                               previous, = struct.unpack_from("<I", blob, index - 4)
                               if previous & 0xffc00000 == 0xf9400000 and previous & 31 == (word >> 5) & 31:
@@ -531,7 +533,7 @@ jobs:
                           destination_register = word & 31
                           use_index = index + 4
                           followed_branch = False
-                          for _ in range(3):
+                          for _ in range(32):
                               if use_index + 4 > size or any(
                                       start <= address + use_index < end for start, end in literals):
                                   break
@@ -564,7 +566,13 @@ jobs:
                                   next_word & 0xff000010 == 0x54000000
                                   or next_word & 0x7e000000 in (0x34000000, 0x36000000)
                               )
-                              if not (next_word == 0xd503201f or writes_other_register
+                              # Shifted integer ALU operations write Rd and flags only.
+                              alu_other = (
+                                  next_word & 0x1f000000 in (0x0a000000, 0x0b000000)
+                                  and destination_register not in (
+                                      next_word & 31, (next_word >> 5) & 31, (next_word >> 16) & 31)
+                              )
+                              if not (next_word == 0xd503201f or writes_other_register or alu_other
                                       or writes_other_address or copies_to_other_register
                                       or arithmetic_on_other_register or conditional_fallthrough
                                       or independent_memory(next_word, destination_register)):
@@ -622,6 +630,37 @@ jobs:
               return counts
 
 
+          def qualify_prelink(report, audit):
+              """Require full kit proofs as well as the independent board checks."""
+              tracked = sum(audit[key] for key in (
+                  "indirect_literal_fallthrough_target_verified",
+                  "indirect_computed_fallthrough_target_verified",
+                  "indirect_fallthrough_target_in_selected_code",
+                  "indirect_fallthrough_target_outside_selected_code",
+              ))
+              calls = audit["indirect_call_requires_target_analysis"]
+              if tracked > calls:
+                  raise ValueError("Duplicate indirect call coverage")
+              unmapped = sum(value for key, value in audit.items() if key.endswith("_unmapped"))
+              pending = audit["adrp_requires_dataflow"]
+              relocation = (report.get("instruction_relocation_complete") is True
+                            and report.get("register_dataflow_qualified") is True
+                            and pending == 0 and unmapped == 0)
+              # Fall-through witnesses do not certify alternate control-flow paths
+              # or the calling convention of an indirect destination.
+              abi = (report.get("abi_qualified") is True and tracked == calls
+                     and audit["direct_call_outside_known_code"] == 0)
+              return {
+                  "candidate_sha256": report["candidate_sha256"],
+                  "adrp_pending": pending, "unmapped": unmapped,
+                  "indirect_calls": calls, "fallthrough_targets": tracked,
+                  "without_fallthrough_target": calls - tracked,
+                  "instruction_relocation_complete": relocation,
+                  "abi_qualified": abi,
+                  "loadable": relocation and abi and report.get("loadable") is True,
+              }
+
+
           def main():
               parser = argparse.ArgumentParser(description=__doc__)
               for name in ("candidate", "native", "original", "board", "kit", "bindings"):
@@ -644,11 +683,21 @@ jobs:
                   report, spec["roots"], native_prelink,
               )
               print(f"Static pointer fixups verified: {sum(counts.values())} ({dict(counts)})")
-              print(f"Call and register audit: {dict(audit_call_boundaries(candidate, original, report, native_prelink, emit_prelink))}", flush=True)
+              audit = audit_call_boundaries(candidate, original, report, native_prelink, emit_prelink)
+              print(f"Call and register audit: {dict(audit)}", flush=True)
               bindings = json.loads(args.bindings.read_text(encoding="utf-8"))
               verify_code_and_storage(candidate, original, report, bindings, native_prelink, emit_prelink)
+              qualification = qualify_prelink(report, audit)
+              report["c21y_validation"] = qualification
+              for key in ("instruction_relocation_complete", "abi_qualified", "loadable"):
+                  report[key] = qualification[key]
+              report_path = args.candidate.with_suffix(".json")
+              pending = report_path.with_suffix(".json.partial")
+              pending.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+              pending.replace(report_path)
+              print(f"C21Y qualification: {qualification}", flush=True)
               blockers = [key for key in ("instruction_relocation_complete", "abi_qualified", "loadable")
-                          if report.get(key) is not True]
+                          if qualification.get(key) is not True]
               if blockers:
                   print("::warning title=Release qualification incomplete::Static pointer verification "
                         "passed; release qualification is missing: " + ", ".join(blockers))
@@ -682,8 +731,11 @@ jobs:
           report = json.loads(kernel.with_suffix('.json').read_text())
           if hashlib.sha256(kernel.read_bytes()).hexdigest() != report.get('candidate_sha256'):
               raise SystemExit('Packaging blocked: kernel has changed since prelink validation')
+          qualification = report.get('c21y_validation', {})
+          if qualification.get('candidate_sha256') != report['candidate_sha256']:
+              raise SystemExit('Packaging blocked: missing or stale C21Y qualification')
           missing = [k for k in ('instruction_relocation_complete', 'abi_qualified', 'loadable')
-                     if report.get(k) is not True]
+                     if report.get(k) is not True or qualification.get(k) is not True]
           if missing:
               raise SystemExit('Packaging blocked: ' + ', '.join(missing))
           PY
