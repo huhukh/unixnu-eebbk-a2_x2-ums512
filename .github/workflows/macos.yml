@@ -416,7 +416,7 @@ jobs:
 
               object_sites = []
 
-              def trace_call(blob, address, index, register, literals):
+              def trace_call(blob, address, index, register, literals, argument=False):
                   """Resolve one straight-line path, stopping at unknown definitions."""
                   operations = []
                   origin = None
@@ -508,7 +508,10 @@ jobs:
                           stop_pc = pc
                           stop = "stack_or_zero"
                           break
-                  if len(operations) >= 2 and operations[0][0] == "load" and operations[1] == ("load", 0):
+                  if not argument and len(operations) >= 2 and operations[0][0] == "load" and operations[1] == ("load", 0):
+                      x1 = None
+                      if direct_source is not None:
+                          x1, _ = trace_call(blob, address, stop_pc - address - slide, 1, literals, argument=True)
                       if origin is not None:
                           stop = "static_origin"
                           stop_pc = pc
@@ -516,12 +519,12 @@ jobs:
                           "call": address + index + slide, "slot_offset": operations[0][1],
                           "base_register": register, "base_operations": operations[2:],
                           "origin": stop, "origin_pc": stop_pc, "address": origin,
-                          "crossed_calls": crossed_calls, "source_callee": direct_source,
+                          "crossed_calls": crossed_calls, "source_callee": direct_source, "x1_candidate": x1,
                       })
                       counts[f"object_origin_{stop}"] += 1
                   if register == 31:
                       return None, "stack_or_zero"
-                  if crossed_calls:
+                  if crossed_calls and not argument:
                       return None, "callee_saved_path"
                   if origin is None:
                       loads = sum(op == "load" for op, _ in operations)
@@ -707,6 +710,95 @@ jobs:
               return counts
 
 
+          def inspect_object_slots(candidate, report, prelink, emit):
+              """Record nominal dispatch candidates without assuming an exact runtime type."""
+              from bisect import bisect_right
+
+              image = prelink.macho(candidate)
+              segments = image["segments"]
+              exports = prelink.exports(candidate, image)
+              by_name = {name: addr for addr, names in exports.items() for name in names}
+              boundaries = sorted(exports)
+              fixups = {item["new_site"]: item["new_target"] for item in report["bindings"]}
+              factories = {
+                  "__ZN8OSNumber10withNumberEyj": "8OSNumber",
+                  "__ZN12OSDictionary12withCapacityEj": "12OSDictionary",
+                  "__ZN7OSArray12withCapacityEj": "7OSArray",
+                  "__ZN20OSCollectionIterator14withCollectionEPK12OSCollection": "20OSCollectionIterator",
+                  "__ZN8OSSymbol11withCStringEPKc": "8OSSymbol",
+                  "__ZN8OSString11withCStringEPKc": "8OSString",
+                  "__ZN6OSData9withBytesEPKvj": "6OSData",
+              }
+              cast = "__ZN15OSMetaClassBase12safeMetaCastEPKS_PK11OSMetaClass"
+              counts = Counter()
+
+              def read(va, fmt):
+                  try:
+                      off = prelink.backed_offset(segments, va, struct.calcsize(fmt), len(candidate))
+                  except ValueError:
+                      return None
+                  return struct.unpack_from(fmt, candidate, off)
+
+              def executable(va):
+                  return va % 4 == 0 and any(
+                      seg["initprot"] & 4 and seg["va"] <= va
+                      and va + 4 <= seg["va"] + min(seg["size"], seg["filesize"]) for seg in segments)
+
+              def resolve_stub(va):
+                  words = read(va, "<III")
+                  if words:
+                      page_word, load, branch = words
+                      if (page_word & 0x9f00001f == 0x90000010
+                              and load & 0xffc003ff == 0xf9400210 and branch == 0xd61f0200):
+                          page, _ = emit.pc_relative_target(page_word, va)
+                          return fixups.get(page + ((load >> 10) & 4095) * 8)
+                  return va
+
+              for site in report["c21y_object_sites"]:
+                  if site["source_callee"] is None:
+                      continue
+                  callee = resolve_stub(site["source_callee"])
+                  if callee is None or not executable(callee):
+                      continue
+                  names = exports.get(callee, [])
+                  if len(names) != 1:
+                      continue
+                  site["source_symbol"] = name = names[0]
+                  counts["named_producer"] += 1
+                  if site["base_operations"]:
+                      continue
+                  if name == cast:
+                      counts["safe_metacast"] += 1
+                      meta = site.get("x1_candidate")
+                      symbols = exports.get(meta, [])
+                      if len(symbols) == 1 and symbols[0].startswith("__ZN") and symbols[0].endswith("10gMetaClassE"):
+                          nominal = symbols[0][4:-len("10gMetaClassE")]
+                      else:
+                          continue
+                  else:
+                      nominal = factories.get(name)
+                  if not nominal:
+                      continue
+                  site["nominal_type"] = nominal
+                  counts["nominal_type"] += 1
+                  table = by_name.get("__ZTV" + nominal)
+                  delta = site["slot_offset"]
+                  if table is None or delta < 0 or delta % 8 or read(table, "<QQ") != (0, 0):
+                      continue
+                  slot = table + 16 + delta
+                  end = bisect_right(boundaries, table)
+                  if end == len(boundaries) or slot + 8 > boundaries[end]:
+                      continue
+                  pointer = read(slot, "<Q")
+                  if not pointer or not executable(pointer[0]):
+                      continue
+                  site["nominal_slot"] = slot
+                  site["nominal_target"] = pointer[0]
+                  site["target_symbols"] = exports.get(pointer[0], [])
+                  counts["executable_nominal_slot"] += 1
+              return dict(counts)
+
+
           def qualify_prelink(report, audit):
               """Require full kit proofs as well as the independent board checks."""
               tracked = sum(audit[key] for key in (
@@ -767,7 +859,10 @@ jobs:
               print(f"Call and register audit: {dict(audit)}", flush=True)
               bindings = json.loads(args.bindings.read_text(encoding="utf-8"))
               verify_code_and_storage(candidate, original, report, bindings, native_prelink, emit_prelink)
+              slots = inspect_object_slots(candidate, report, native_prelink, emit_prelink)
+              print(f"Nominal object dispatch: {slots}", flush=True)
               qualification = qualify_prelink(report, audit)
+              qualification["nominal_dispatch"] = slots
               report["c21y_validation"] = qualification
               for key in ("instruction_relocation_complete", "abi_qualified", "loadable"):
                   report[key] = qualification[key]
