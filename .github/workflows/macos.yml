@@ -531,7 +531,55 @@ jobs:
                           continue
                       target, _ = emit.pc_relative_target(word, address + pos)
                       sources.setdefault(target - address, []).append(pos)
-                  return sources
+                  # Recognize a bounded byte-indexed, signed 32-bit relative switch.
+                  # Verify the range guard, index preservation, local table and all
+                  # destinations before adding any predecessor to the graph.
+                  switches = {}
+                  for end in range(28, len(blob) - 3, 4):
+                      br, = struct.unpack_from("<I", blob, end)
+                      if br & 0xfffffc1f != 0xd61f0000:
+                          continue
+                      page, add, adr, load, combine = struct.unpack_from("<5I", blob, end - 20)
+                      target, base, idx, tmp = (br >> 5) & 31, page & 31, (load >> 16) & 31, load & 31
+                      if (len({target, base, idx, tmp, 31}) != 5
+                              or page & 0x9f000000 != 0x90000000
+                              or add & 0xffc003ff != (0x91000000 | base << 5 | base)
+                              or adr != (0x10000000 | target)
+                              or load & 0xffe0ffe0 != (0xb8a07800 | base << 5)
+                              or combine != (0x8b000000 | tmp << 16 | target << 5 | target)):
+                          continue
+                      table = emit.pc_relative_target(page, address + end - 20)[0] + ((add >> 10) & 4095) - address
+                      if table % 4 or table < 0:
+                          continue
+                      for pos in range(end - 24, max(7, end - 256), -4):
+                          op, = struct.unpack_from("<I", blob, pos)
+                          if op & 0xff00001f == 0x54000008:
+                              byte, cmp = struct.unpack_from("<II", blob, pos - 8)
+                              bound = (cmp >> 10) & 4095
+                              if (byte & 0xffc0001f != 0x39400000 | idx
+                                      or cmp & 0xffc003ff != (0x7100001f | idx << 5)
+                                      or bound > 255 or table + 4 * (bound + 1) > len(blob)
+                                      or pos - 4 in sources or pos in sources
+                                      or any(i in sources for i in range(pos + 4, end + 4, 4))
+                                      or any(lo < address + end + 4 and address + pos - 8 < hi for lo, hi in literals)):
+                                  break
+                              default = emit.pc_relative_target(op, address + pos)[0] - address
+                              offsets = struct.unpack_from(f"<{bound+1}i", blob, table)
+                              targets = {end - 12 + delta for delta in offsets}
+                              if not all(0 <= t <= len(blob) - 4 and t % 4 == 0
+                                         and not pos - 4 <= t <= end
+                                         and not table <= t < table + 4 * (bound + 1)
+                                         and not any(lo <= address + t < hi for lo, hi in literals)
+                                         for t in targets | {default}):
+                                  break
+                              switches[end] = targets
+                              for t in targets:
+                                  sources.setdefault(t, []).append(end)
+                              break
+                          if (op & 31 == idx or op & 0x1f000000 not in
+                                  (0x0a000000, 0x0b000000, 0x11000000, 0x12000000, 0x13000000, 0x1b000000)):
+                              break
+                  return sources, switches
 
               def backward_path(blob, address, index, sources, literals):
                   # No sequential edge enters the instruction after B, BR or RET.
@@ -553,12 +601,50 @@ jobs:
                       yield pos, insn
                       pos -= 4
 
+              def frame_delta(blob, address, index, sources, literals):
+                  # Traverse all known incoming edges, including fall-through. A loop
+                  # cannot establish a frame without a reachable, consistent setup.
+                  todo, seen, values = [index], set(), set()
+                  while todo:
+                      end = todo.pop()
+                      if end in seen:
+                          continue
+                      if end < 4 or len(seen) >= 8192:
+                          return None
+                      seen.add(end)
+                      todo.extend(sources.get(end, ()))
+                      loc = end - 4
+                      if any(lo <= address + loc < hi for lo, hi in literals):
+                          return None
+                      prior, = struct.unpack_from("<I", blob, loc)
+                      if prior & 0xfffffc1f in (0xd65f0000, 0xd61f0000) or prior & 0xfc000000 == 0x14000000:
+                          if not sources.get(end):
+                              return None
+                          continue
+                      adjustment = 0
+                      if prior & 0xffc003ff == 0xd10003ff:
+                          if loc < 4 or loc in sources:
+                              return None
+                          adjustment = (prior >> 10) & 4095
+                          prior, = struct.unpack_from("<I", blob, loc - 4)
+                          if prior & 0xffc003ff != 0x910003fd:
+                              return None
+                      if prior & 0xffc003ff == 0x910003fd:
+                          values.add(adjustment + ((prior >> 10) & 4095))
+                          continue
+                      if (prior & 0x1f00001f == 0x1100001f and not prior & (1 << 29)
+                              or prior & 0x3b8003e0 in (0x288003e0, 0x298003e0)
+                              or prior & 0x3b2007e0 == 0x380007e0):
+                          return None
+                      todo.append(loc)
+                  return values.pop() if len(values) == 1 else None
+
               def trace_call(blob, address, index, register, literals, argument=False, sources=None,
                              initial=(), spill=None, budget=None, depth=0):
                   """Resolve one straight-line path, stopping at unknown definitions."""
                   operations = list(initial)
                   if budget is None:
-                      budget = [96]
+                      budget = [512, {}]
                   origin = None
                   crossed_calls = 0
                   direct_source = None
@@ -582,8 +668,13 @@ jobs:
                               budget[0] -= len(incoming)
                               agreed = None
                               for edge in incoming:
-                                  result = trace_call(blob, address, edge, register, literals,
-                                                      True, sources, operations, stack_offset, budget, depth + 1)
+                                  cache = budget[1]
+                                  state = (edge, register, tuple(operations), stack_offset)
+                                  if state not in cache:
+                                      cache[state] = (None, "join_cycle")
+                                      cache[state] = trace_call(blob, address, edge, register, literals,
+                                                                True, sources, operations, stack_offset, budget, depth + 1)
+                                  result = cache[state]
                                   if result[0] is None or (agreed and result != agreed):
                                       return None, "join_unproven"
                                   agreed = result
@@ -606,10 +697,11 @@ jobs:
                                   or insn & 0x3fe00c00 == 0x38600800
                                   or insn & 0x1f800000 == 0x13000000
                                   or (insn & 0x3fe00400 == 0x38400400 and rn != 31)
-                                  or insn & 0xffc00000 == 0xfd400000
+                                  or insn & 0xffc00000 in (0xfd400000, 0x3dc00000, 0xbd400000)
                                   or insn & 0x9ff80c00 == 0x0f000400
                                   or insn & 0x7f800000 == 0x72000000
-                                  or insn & 0x7fe0fc00 in (0x1ac02000, 0x1ac00800)
+                                  or insn & 0x7fe0fc00 in (0x1ac02000, 0x1ac00800, 0x1ac02400)
+                                  or insn & 0xffe00c00 in (0xb8a00800, 0x78e00800)
                                   or insn & 0x3fe00c00 == 0x38400000
                                   or insn & 0x3fe00410 == 0x3a400000
                                   or (insn & 0x3fe00400 == 0x38000400 and rn != 31)
@@ -617,12 +709,12 @@ jobs:
                                   or (insn & 0xffc00000 == 0xad000000 and rn not in (29, 31))
                                   or insn & 0x7f800000 in (0x12800000, 0x52800000, 0x72800000)
                                   or insn & 0x3fe00800 == 0x1a800000
-                                  or insn & 0xffc00000 == 0xa9400000
+                                  or insn & 0x7fc00000 == 0x29400000
                                   or insn & 0x7fe00000 == 0x1b000000):
                               continue
                           if insn & 0x3fe00c00 == 0x38000000 and rn not in (29, 31) and pos >= 4:
                               prior, = struct.unpack_from("<I", blob, pos - 4)
-                              if (prior & 0xffc003ff == (0x910003e0 | rn) and pos not in sources
+                              if (prior & 0xffc003ff == (0x910003e0 | rn) and sources is not None and pos not in sources
                                       and not any(lo <= address + pos - 4 < hi for lo, hi in literals)):
                                   start = ((prior >> 10) & 4095) + ((((insn >> 12) & 511) ^ 256) - 256)
                                   width = 1 << (insn >> 30)
@@ -632,31 +724,24 @@ jobs:
                           # Compare FP-relative STUR against the spill using the nearest
                           # frame setup. Reject a second frame or SP adjustment.
                           if insn & 0x3fe00c00 == 0x38000000 and rn == 29:
-                              for loc, prior in backward_path(blob, address, pos, sources, literals):
-                                  adjustment = 0
-                                  if prior & 0xffc003ff == 0xd10003ff and loc >= 4:
-                                      adjustment = (prior >> 10) & 4095
-                                      prior, = struct.unpack_from("<I", blob, loc - 4)
-                                      if prior & 0xffc003ff != 0x910003fd:
-                                          return None, "stack_fp_adjustment"
-                                  if prior & 0xffc003ff == 0x910003fd:
-                                      start = adjustment + ((prior >> 10) & 4095) + ((((insn >> 12) & 511) ^ 256) - 256)
-                                      width = 1 << (insn >> 30)
-                                      if start + width > stack_offset and start < stack_offset + 8:
-                                          return None, "stack_fp_overlap"
-                                      break
-                                  if (prior & 0xfffffc1f in (0xd65f0000, 0xd61f0000)
-                                          or prior & 0xfc000000 == 0x14000000
-                                          or prior & 0x1f00001f == 0x1100001f and not prior & (1 << 29)
-                                          or prior & 0x3b8003e0 in (0x288003e0, 0x298003e0)
-                                          or prior & 0x3b2007e0 == 0x380007e0
-                                          or any(lo <= address + loc < hi for lo, hi in literals)):
-                                      return None, "stack_fp_boundary"
-                              else:
+                              delta = frame_delta(blob, address, pos, sources, literals) if sources is not None else None
+                              if delta is None:
                                   return None, "stack_fp_unknown"
+                              start = delta + ((((insn >> 12) & 511) ^ 256) - 256)
+                              width = 1 << (insn >> 30)
+                              if start == stack_offset and width == 8 and rd != 31:
+                                  register, stack_offset = rd, None
+                                  continue
+                              if start + width > stack_offset and start < stack_offset + 8:
+                                  return None, "stack_fp_overlap"
                               continue
                           if insn & 0xffc00000 == 0x29000000 and rn not in (29, 31):
                               continue
+                          if insn & 0xffc00000 == 0x3d800000 and rn == 31:
+                              start = ((insn >> 10) & 4095) * 16
+                              if start + 16 <= stack_offset or start >= stack_offset + 8:
+                                  continue
+                              return None, "stack_vector_overlap"
                           if insn & 0xffc00000 == 0xad000000 and rn == 31:
                               start = ((((insn >> 15) & 127) ^ 64) - 64) * 16
                               if start + 32 <= stack_offset or start >= stack_offset + 8:
@@ -722,6 +807,12 @@ jobs:
                           delta = ((immediate ^ 64) - 64) * 8
                           operations.append(("load", delta if register == rd else delta + 8))
                           register = rn
+                      elif argument and sources is not None and rd == register and rn == 29 and insn & 0xffe00c00 == 0xf8400000:
+                          delta = frame_delta(blob, address, pos, sources, literals)
+                          if delta is None:
+                              return None, "fp_load_unknown"
+                          stack_offset = delta + ((((insn >> 12) & 511) ^ 256) - 256)
+                          continue
                       elif rd == register and insn & 0xffe00c00 == 0xf8400000:
                           immediate = (insn >> 12) & 511
                           operations.append(("load", (immediate ^ 256) - 256))
@@ -791,7 +882,25 @@ jobs:
                   if register == 31 or stack_offset is not None:
                       return None, "stack_or_zero"
                   if crossed_calls and not argument:
-                      return None, "callee_saved_path"
+                      # This is a fall-through witness, never a proof of the intervening
+                      # calls' ABI. Accept only ADR/ADRP and read-only bound pointer chains.
+                      if origin is None or insn & 0x1f000000 != 0x10000000:
+                          return None, "callee_saved_path"
+                      value = origin
+                      for op, delta in reversed(operations):
+                          value += delta
+                          if op == "load":
+                              if (value % 8 or value not in fixups or not any(
+                                      seg["initprot"] == 1 and seg["va"] <= value <= seg["va"] + seg["filesize"] - 8
+                                      for seg in destination)):
+                                  return None, "callee_saved_path"
+                              ptr = prelink.backed_offset(destination, value, 8, len(candidate))
+                              if struct.unpack_from("<Q", candidate, ptr)[0] != fixups[value]:
+                                  raise ValueError(f"Stale read-only binding at {value:#x}")
+                              value = fixups[value]
+                      require_executable(address + index + slide, value)
+                      counts["indirect_callee_saved_witnesses"] += 1
+                      return value, "load" if any(op == "load" for op, _ in operations) else "computed"
                   if origin is None:
                       loads = sum(op == "load" for op, _ in operations)
                       if loads > 1:
@@ -815,14 +924,17 @@ jobs:
                   blob = candidate[offset:offset + size]
                   literals = [(r["va"], r["va"] + r["size"]) for r in report["known_inline_data"]
                               if r["module"] == name]
-                  sources = branch_sources(blob, address, literals)
+                  sources, switches = branch_sources(blob, address, literals)
                   for index in range(0, size - 3, 4):
                       pc = address + index
                       if any(start <= pc < end for start, end in literals):
                           continue
                       word, = struct.unpack_from("<I", blob, index)
                       if word & 0xfffffc1f == 0xd61f0000:
-                          counts["indirect_branches_pending"] += 1
+                          if index in switches:
+                              counts["bounded_switch_sites"] += 1
+                          else:
+                              counts["indirect_branches_pending"] += 1
                       if word & 0xfc000000 == 0x94000000:
                           counts["direct_calls"] += 1
                           target, _ = emit.pc_relative_target(word, pc + slide)
@@ -876,6 +988,7 @@ jobs:
                           use_index = index + 4
                           followed_branch = False
                           split_path = False
+                          alternate_loads = set()
                           seen_adrp = set()
                           for _ in range(96):
                               if use_index in seen_adrp:
@@ -897,6 +1010,14 @@ jobs:
                                       use_index += 8
                                       continue
                                   split_path = True
+                                  edge = dest - address
+                                  if (0 <= edge <= size - 4 and not any(
+                                          lo <= dest < hi for lo, hi in literals)):
+                                      consumer, = struct.unpack_from("<I", blob, edge)
+                                      if (consumer & 0x3fc00000 == 0x39400000
+                                              and (consumer >> 5) & 31 == destination_register
+                                              and destination_register != 31):
+                                          alternate_loads.add(edge)
                               if next_word & 0xfc000000 == 0x14000000 and len(seen_adrp) < 96:
                                   branch_target, _ = emit.pc_relative_target(next_word, address + use_index)
                                   branch_index = branch_target - address
@@ -1005,6 +1126,11 @@ jobs:
                               scope = "local_branch"
                           else:
                               scope = "adjacent" if use_index == index + 4 else "fallthrough"
+                          if (len(alternate_loads) == 1 and (add >> 5) & 31 != destination_register):
+                              # A taken-edge witness does not close the other path.
+                              use_index, = alternate_loads
+                              add, = struct.unpack_from("<I", blob, use_index)
+                              scope = "taken_edge"
                           if destination_register == 31 or (add >> 5) & 31 != destination_register:
                               counts["adrp_requires_dataflow"] += 1
                               continue
