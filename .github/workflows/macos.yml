@@ -73,6 +73,11 @@ jobs:
         with:
           path: device
 
+      - name: Check device validator paths before building
+        run: |
+          test -s "$GITHUB_WORKSPACE/device/scripts/c21y_prelink.py"
+          test -s "$GITHUB_WORKSPACE/device/scripts/check_c21y_prelink.py"
+
       - name: Clone UniXNU core
         run: |
           set -eux
@@ -289,8 +294,8 @@ jobs:
           set -euxo pipefail
           WORK=out/realme-c21y-rmx3261/ios-16.5-20F66/realme-c21y-rmx3261
           NATIVE="$WORK/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped"
-          python3 "$GITHUB_WORKSPACE/scripts/check_c21y_prelink.py" "$WORK/tree/kits/XnuPrelink"
-          python3 "$GITHUB_WORKSPACE/scripts/c21y_prelink.py" "$WORK/kernel/kernel.macho" "$NATIVE" out/ipsw/20F66/kernelcache.decompressed "$GITHUB_WORKSPACE/device/board.toml" "$WORK/tree/kits/XnuPrelink" "$GITHUB_WORKSPACE/device/drivers/SdhciBlock/storage-bindings.json"
+          python3 "$GITHUB_WORKSPACE/device/scripts/check_c21y_prelink.py" "$WORK/tree/kits/XnuPrelink"
+          python3 "$GITHUB_WORKSPACE/device/scripts/c21y_prelink.py" "$WORK/kernel/kernel.macho" "$NATIVE" out/ipsw/20F66/kernelcache.decompressed "$GITHUB_WORKSPACE/device/board.toml" "$WORK/tree/kits/XnuPrelink" "$GITHUB_WORKSPACE/device/drivers/SdhciBlock/storage-bindings.json"
 
       - name: Archive C21Y kernel after the binding and static prelink checks
         if: github.ref_name == 'ci/c21y-20f66-prelink'
