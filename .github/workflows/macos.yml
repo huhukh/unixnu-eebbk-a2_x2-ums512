@@ -425,8 +425,14 @@ jobs:
               def independent_alu(word, tracked):
                   # Logical immediates, bitfields, extracts, conditional select
                   # and multiply-add write only Rd (including its W alias).
+                  if (word & 0xbf20fc00 == 0x0e208400 or word & 0xfffffc00 == 0x1e270000
+                          or word & 0xffe00c00 == 0xfc000000 or word & 0xbffffc00 == 0x2e303800
+                          or word & 0xfffffc00 == 0x1e230000):
+                      return True
                   if word & 31 == tracked:
                       return False
+                  if word & 0xfffffc00 == 0x1e260000:
+                      return True
                   return (word & 0x1f800000 in (0x12000000, 0x13000000, 0x13800000)
                           or word & 0x3fe00800 == 0x1a800000
                           or word & 0x7fe00000 == 0x1b000000)
@@ -525,17 +531,19 @@ jobs:
 
               def backward_path(blob, address, index, sources, literals):
                   # No sequential edge enters the instruction after B, BR or RET.
-                  # Only follow one unambiguous earlier branch, bounded to this image.
+                  # Follow a unique incoming edge and reject loops.
+                  visited = set()
                   pos = index - 4
-                  for _ in range(512 if sources else 128):
-                      if pos < 0:
+                  for _ in range(1024 if sources else 128):
+                      if pos < 0 or pos in visited:
                           return
+                      visited.add(pos)
                       insn, = struct.unpack_from("<I", blob, pos)
                       if sources and not any(lo <= address + pos < hi for lo, hi in literals) and (
                                       insn & 0xfc000000 == 0x14000000
                                       or insn & 0xfffffc1f in (0xd61f0000, 0xd65f0000)):
                           incoming = sources.get(pos + 4, ())
-                          if len(incoming) == 1 and incoming[0] < pos:
+                          if len(incoming) == 1 and incoming[0] not in visited and incoming[0] != index:
                               pos = incoming[0] - 4
                               continue
                       yield pos, insn
@@ -547,6 +555,7 @@ jobs:
                   origin = None
                   crossed_calls = 0
                   direct_source = None
+                  stack_offset = None
                   stop = "window_limit"
                   stop_pc = None
                   for pos, insn in backward_path(blob, address, index, sources if argument else None, literals):
@@ -557,6 +566,48 @@ jobs:
                       pc = address + pos + slide
                       direct = insn & 0xfc000000 == 0x94000000
                       indirect = insn & 0xfffffc1f == 0xd63f0000
+                      if stack_offset is not None:
+                          # Trace a local SP spill as an argument hint only. Reject
+                          # SP changes, unsupported stores and partial overlaps.
+                          if direct or indirect or conditional_branch(insn):
+                              continue
+                          if insn & 0x7c000000 == 0x14000000 or insn & 0xfe000000 == 0xd6000000:
+                              return None, "stack_boundary"
+                          if insn & 0x1f000000 in (0x10000000, 0x0a000000, 0x0b000000) and rd != 31:
+                              continue
+                          if insn & 0x1f800000 == 0x11000000 and rd != 31:
+                              continue
+                          if (insn & 0x7f000000 == 0x6b000000
+                                  or insn & 0x7f800000 in (0x12800000, 0x52800000, 0x72800000)
+                                  or insn & 0x3fe00800 == 0x1a800000
+                                  or insn & 0xffc00000 == 0xa9400000
+                                  or insn & 0x7fe00000 == 0x1b000000):
+                              continue
+                          if insn & 0x3b000000 == 0x39000000 and not insn & (1 << 26):
+                              if rn != 31 or insn & 0x00c00000:
+                                  continue
+                              width = 1 << (insn >> 30)
+                              start = ((insn >> 10) & 4095) * width
+                              if start + width <= stack_offset or start >= stack_offset + 8:
+                                  continue
+                              if width != 8 or start != stack_offset:
+                                  return None, "stack_overlap"
+                              register = rd
+                          elif insn & 0xffc00000 == 0xa9000000:
+                              if rn != 31:
+                                  continue
+                              start = ((((insn >> 15) & 127) ^ 64) - 64) * 8
+                              if start + 16 <= stack_offset or start >= stack_offset + 8:
+                                  continue
+                              if stack_offset not in (start, start + 8):
+                                  return None, "stack_overlap"
+                              register = rd if stack_offset == start else (insn >> 10) & 31
+                          else:
+                              return None, "stack_unknown"
+                          if register == 31:
+                              return None, "stack_zero"
+                          stack_offset = None
+                          continue
                       if direct or indirect:
                           # AAPCS64 x19-x28 are callee-saved. Follow them only
                           # for provenance, never as proof of a loaded target.
@@ -637,6 +688,9 @@ jobs:
                               stop = "unknown_instruction"
                           break
                       if register == 31:
+                          if argument and rn == 31 and insn & 0xffc00000 in (0xf9400000, 0xa9400000):
+                              _, stack_offset = operations.pop()
+                              continue
                           stop_pc = pc
                           stop = "stack_or_zero"
                           break
@@ -655,7 +709,7 @@ jobs:
                           "crossed_calls": crossed_calls, "source_callee": direct_source, "x1_candidate": x1, "x1_source": x1_kind,
                       })
                       counts[f"object_origin_{stop}"] += 1
-                  if register == 31:
+                  if register == 31 or stack_offset is not None:
                       return None, "stack_or_zero"
                   if crossed_calls and not argument:
                       return None, "callee_saved_path"
@@ -739,6 +793,21 @@ jobs:
                                       use_index = branch_index
                                       followed_branch = True
                                       continue
+                              # AAPCS64 return path only. This dependency cannot qualify the callee ABI.
+                              if 19 <= destination_register <= 28 and (
+                                      next_word & 0xfc000000 == 0x94000000 or
+                                      (next_word & 0xfffffc1f == 0xd63f0000
+                                       and (next_word >> 5) & 31 != destination_register)):
+                                  counts["adrp_callee_saved_crossings"] += 1
+                                  use_index += 4
+                                  continue
+                              # FMOV Wd,Sn, LDUR Q and LDAXR Wt have distinct register effects.
+                              if ((next_word & 0xfffffc00 == 0x1e260000 and next_word & 31 != destination_register)
+                                      or (next_word & 0xffe00c00 == 0x3cc00000 and (next_word >> 5) & 31 != destination_register)
+                                      or (next_word & 0xfffffc00 == 0x885ffc00
+                                          and destination_register not in (next_word & 31, (next_word >> 5) & 31))):
+                                  use_index += 4
+                                  continue
                               writes_other_register = (
                                   next_word & 0x7f800000 in (0x12800000, 0x52800000, 0x72800000)
                                   and next_word & 31 != destination_register
