@@ -22,6 +22,9 @@ def check_candidate(candidate, native, original, report, roots, prelink):
             raise ValueError(f"{digest_key} does not match the prelink report")
 
     plan = prelink.plan(native, original, roots, report["slide"])
+    for field in ("components", "codeless_components", "kernel_interfaces", "pointer_counts", "extents"):
+        if report[field] != plan[field]:
+            raise ValueError(f"Reported {field} differs from the independently selected components")
     if not plan["bindings"] or report["bindings"] != plan["bindings"]:
         raise ValueError("Reported fixups differ from the plan derived from the original cache")
 
@@ -45,6 +48,19 @@ def check_candidate(candidate, native, original, report, roots, prelink):
     return counts
 
 
+def verify_indirect_sites(records, expected):
+    """Require exact one-to-one PC, module and operand coverage, even if totals agree."""
+    seen = set()
+    for item in records:
+        pc = item["pc"]
+        if pc in seen or expected.get(pc) != (item["module"], item["op"], item["reg"]):
+            raise ValueError(f"Duplicate or inconsistent indirect transfer at {pc:#x}")
+        seen.add(pc)
+    if len(seen) != len(expected):
+        raise ValueError("Missing indirect transfers in candidate audit")
+    return len(seen)
+
+
 def verify_code_and_storage(candidate, original, report, bindings, prelink, emit):
     source = prelink.macho(original)["segments"]
     image = prelink.macho(candidate)
@@ -54,6 +70,7 @@ def verify_code_and_storage(candidate, original, report, bindings, prelink, emit
     entries = {entry["CFBundleIdentifier"]: entry for entry in metadata["_PrelinkInfoDictionary"]}
     slide = report["slide"]
     count = 0
+    transfers = {}
     for name in report["components"]:
         address = entries[name]["_PrelinkExecutableLoadAddr"]
         at = prelink.backed_offset(source, address, 32, len(original))
@@ -72,12 +89,20 @@ def verify_code_and_storage(candidate, original, report, bindings, prelink, emit
                 pc = va + offset
                 if any(start <= pc < end for start, end in ranges):
                     continue
-                target = emit.pc_relative_target(struct.unpack_from("<I", old, offset)[0], pc)
+                insn, = struct.unpack_from("<I", old, offset)
+                if insn & 0xfffffc1f in (0xd61f0000, 0xd63f0000):
+                    if pc + slide in transfers:
+                        raise ValueError("Overlapping component transfer addresses")
+                    op = "blr" if insn & (1 << 21) else "br"
+                    transfers[pc + slide] = (name, op, (insn >> 5) & 31)
+                target = emit.pc_relative_target(insn, pc)
                 if target is not None:
                     actual = emit.pc_relative_target(struct.unpack_from("<I", new, offset)[0], pc + slide)
                     if actual != (target[0] + slide, target[1]):
                         raise ValueError(f"PC-relative target changed for {name} at {pc:#x}")
                     count += 1
+    verified_sites = verify_indirect_sites(report["c21y_indirect_sites"], transfers)
+    print(f"Original and candidate indirect transfers matched: {verified_sites}")
     if not count or count != report["pc_relative_encodings_preserved"]:
         raise ValueError("PC-relative instruction coverage differs from the report")
     print(f"PC-relative instruction targets verified: {count}", flush=True)
@@ -701,6 +726,7 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
         counts["page_graph_blocked_sites"] += bool(rejected)
         return not rejected, uses
 
+    indirect_sites = []
     object_sites = []
     classes = {}
     stub_cache = {}
@@ -1376,10 +1402,14 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                 continue
             word, = struct.unpack_from("<I", blob, index)
             if word & 0xfffffc1f == 0xd61f0000:
+                transfer = dict(pc=pc + slide, module=name, op="br", reg=(word >> 5) & 31)
+                indirect_sites.append(transfer)
                 counts["br_total"] += 1
                 if receiver_slot(blob, index, address, incoming, literals) is not None:
                     counts["br_receiver_slot"] += 1
                 if index in switches:
+                    transfer["evidence"] = "table"
+                    transfer["targets"] = [address + slide + t for t in sorted(switches[index])]
                     counts["bounded_switch_sites"] += 1
                 else:
                     kind = verify_br_stub(blob, index, pc, slide, incoming, literals, candidate, original,
@@ -1390,6 +1420,7 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                                                    bound_sites, prelink, emit, tail_exports=stub_exports)
                         if kind:
                             counts["br_tail_chain"] += 1
+                    transfer["evidence"] = kind or "unknown"
                     if not kind:
                         counts["indirect_branches_pending"] += 1
                     else:
@@ -1438,12 +1469,16 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                             site["other_argument_aliases"] = others
                             counts["blr_non_x0_alias"] += 1
                     counts["blr_receiver_slot" if site["receiver_x0_verified"] else "blr_receiver_unproven"] += 1
+                transfer = dict(pc=pc + slide, module=name, op="blr", reg=(word >> 5) & 31,
+                                evidence="unknown", source=kind, candidate_target=target)
+                indirect_sites.append(transfer)
                 if target is None:
                     counts[f"unresolved_blr_{kind}"] += 1
                     continue
                 pair = unchanged_blr_chain(blob, index, address, target, incoming, all_literals, code_ranges,
                                            slide, original, candidate, source, destination, bound_sites, prelink,
                                            emit, call_exports=stub_exports)
+                transfer["evidence"] = "component" if pair is True else (pair or "fallthrough")
                 if pair is True or pair == "identical_leaf":
                     counts["indirect_unchanged_pair"] += 1
                     if pair == "identical_leaf":
@@ -1675,6 +1710,7 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                 counts[key] += 1
     report["c21y_class_names"] = {str(addr): next(iter(names)) for addr, names in classes.items()
                                     if len(names) == 1}
+    report["c21y_indirect_sites"] = indirect_sites
     report["c21y_page_paths"] = page_paths
     report["c21y_object_sites"] = object_sites
     return counts
@@ -1908,6 +1944,15 @@ def qualify_prelink(report, audit, slots, verified_encodings, static_fixups):
     if receivers != len(report.get("c21y_object_sites", [])) or receivers > calls:
         raise ValueError("Incomplete BLR receiver accounting")
     pairs = audit["indirect_unchanged_pair"]
+    records = report.get("c21y_indirect_sites", ())
+    classified = Counter((s["op"], s["evidence"]) for s in records)
+    if (len(records) != calls + audit["br_total"]
+            or classified["br", "unknown"] != audit["indirect_branches_pending"]
+            or classified["br", "kernel"] != audit["br_stub_kernel"]
+            or classified["br", "table"] != audit["bounded_switch_sites"]
+            or classified["blr", "unknown"] != calls - tracked
+            or classified["blr", "component"] + classified["blr", "identical_leaf"] != pairs):
+        raise ValueError("Indirect target evidence disagrees with qualification totals")
     if not 0 <= pairs <= tracked <= calls:
         raise ValueError("Inconsistent indirect ABI evidence")
     # Original caller and callee code must both survive at the same relative

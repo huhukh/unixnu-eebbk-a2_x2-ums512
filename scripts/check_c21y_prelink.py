@@ -130,7 +130,13 @@ assert run((0xf9400262,0xd65f03c0,0x90000013,0x17fffffd))['local_branch_adrp_ldr
 assert run((0x90000013,0x14000001,0x17ffffff))['adrp_requires_dataflow']==1
 print('PASS: backward ADRP use and cycle rejection')
 from collections import Counter
-q=audit.qualify_prelink
+def q(r,a,slots,verified,count):
+    r=dict(r)
+    r.setdefault('c21y_indirect_sites',[
+        dict(op="blr",evidence="component" if a['indirect_unchanged_pair'] else "fallthrough")
+    ]+[dict(op="br",evidence=k) for k in ("unknown","kernel")
+       if a["indirect_branches_pending" if k=="unknown" else "br_stub_kernel"]])
+    return audit.qualify_prelink(r,a,slots,verified,count)
 r=dict(candidate_sha256="fixture",pc_relative_encodings_preserved=4,bindings=[1],loadable=False,abi_qualified=False,instruction_relocation_complete=False)
 a=Counter(adrp_total=1,adjacent_adrp_add_mapped=1,direct_calls=1,direct_call_into_selected_code=1,indirect_call_requires_target_analysis=1,indirect_computed_fallthrough_target_verified=1,indirect_unchanged_pair=1)
 slots=dict(matching_slot_symbol=1,nominal_type=1,safe_metacast=1)
@@ -416,3 +422,15 @@ assert 0x1010 in graph["uses"]
 assert any(v["register"]==3 for v in graph["unresolved"])
 assert branch["adrp_alternate_edge_pending"]==1
 print("PASS: loop table identity, back-edge guard, alias witnesses and pending sibling")
+
+sites=[dict(pc=4,module="driver",op="br",reg=1),dict(pc=8,module="driver",op="blr",reg=2)]
+expected={4:("driver","br",1),8:("driver","blr",2)}
+assert audit.verify_indirect_sites(sites,expected)==2
+for invalid in [sites[:1],sites[:1]*2,[sites[0],dict(sites[1],reg=1)],[sites[0],dict(sites[1],op="br")]]:
+    try: audit.verify_indirect_sites(invalid,expected)
+    except ValueError: pass
+    else: raise AssertionError("stale transfer passed")
+try: q(dict(r,c21y_indirect_sites=[dict(op="blr",evidence="fallthrough")]),a,slots,4,1)
+except ValueError: pass
+else: raise AssertionError("stale ABI classification passed")
+print("PASS: complete paired transfer inventory and per-site evidence veto")
