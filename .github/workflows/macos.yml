@@ -547,6 +547,69 @@ jobs:
               return False
 
 
+          def receiver_slot(blob, index, address, entries, literals):
+              """Match X0 to the object feeding an indirect call in the same basic block."""
+              if index < 8 or address + index in entries:
+                  return None
+              call, = struct.unpack_from("<I", blob, index)
+              if call & 0xfffffc1f not in (0xd63f0000, 0xd61f0000):
+                  return None
+              # Use unique values, including for reloaded pointers. Separate reads from
+              # the same address need not agree. W writes always destroy pointer identity.
+              regs = list(range(32))
+              loads = {}
+              for pos in range(max(0, index - 96), index, 4):
+                  pc = address + pos
+                  if pc in entries:
+                      regs = list(range(32))
+                      loads.clear()
+                  w, = struct.unpack_from("<I", blob, pos)
+                  rd, rn, rm = w & 31, (w >> 5) & 31, (w >> 16) & 31
+                  if any(lo <= pc < hi for lo, hi in literals):
+                      regs = list(range(32))
+                      loads.clear()
+                      continue
+                  if w == 0xd503201f:
+                      continue
+                  if w & 0xffe0ffe0 == 0xaa0003e0 and rm != 31:
+                      regs[rd] = regs[rm]
+                  elif w & 0xffc00000 == 0x91000000 and rn != 31 and not (w >> 10) & 4095:
+                      regs[rd] = regs[rn]
+                  elif (w & 0xffc00000 == 0xf9400000 or w & 0xffe00c00 == 0xf8400000) and rn != 31:
+                      offset = (((w >> 10) & 4095) * 8 if w & 0xffc00000 == 0xf9400000
+                                else ((((w >> 12) & 511) ^ 256) - 256))
+                      loads[pos + 32] = (regs[rn], offset)
+                      regs[rd] = pos + 32
+                  elif (w & 0x1f000000 in (0x10000000, 0x11000000, 0x12000000, 0x13000000,
+                                            0x0a000000, 0x0b000000, 0x1b000000)
+                        or w & 0x3fc00000 == 0x39400000 or w & 0x3fe00800 == 0x1a800000
+                        or w & 0x7fe0fc00 in (0x1ac00800, 0x1ac00c00)):
+                      regs[rd] = pos + 32
+                  elif (w & 0x7fc00000 == 0x29400000
+                        or (rn == 31 and w & 0x7fc00000 in (0x28c00000, 0x29c00000))):
+                      second = (w >> 10) & 31
+                      if rd == second:
+                          return None
+                      # A restored register gets a new identity even if its value
+                      # happens to match the value before the load pair.
+                      regs[rd], regs[second] = pos + 32, pos + 33
+                  elif (w & 0x3fc00000 == 0x39000000 or w & 0x7fc00000 == 0x29000000
+                        or w & 0x3fe00c00 == 0x38000000 or w & 0x3f000000 == 0x3d000000):
+                      continue
+                  else:
+                      # A call, branch, writeback or unsupported instruction truncates
+                      # the usable prefix. No value from before it can satisfy the match.
+                      regs = list(range(32))
+                      loads.clear()
+              target = (call >> 5) & 31
+              if target == 31 or regs[target] not in loads:
+                  return None
+              table, offset = loads[regs[target]]
+              if offset < 0 or offset % 8 or loads.get(table) != (regs[0], 0):
+                  return None
+              return offset
+
+
           def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots=()):
               """Record statically provable call and adjacent ADRP/ADD constraints."""
               source = prelink.macho(original)["segments"]
@@ -574,14 +637,16 @@ jobs:
                   return export_pair
 
               all_literals = [(entry["va"], entry["va"] + entry["size"]) for entry in report["known_inline_data"]]
-              incoming = set()
+              incoming, transfer_sources = set(), {}
               for module, va, length in code_ranges:
                   off = prelink.backed_offset(destination, va + slide, length, len(candidate))
                   for pos in range(0, length - 3, 4):
                       insn, = struct.unpack_from("<I", candidate, off + pos)
                       if (insn & 0x7c000000 == 0x14000000 or insn & 0xff000010 == 0x54000000
                               or insn & 0x7e000000 in (0x34000000, 0x36000000)):
-                          incoming.add(emit.pc_relative_target(insn, va + pos)[0])
+                          dest = emit.pc_relative_target(insn, va + pos)[0]
+                          incoming.add(dest)
+                          transfer_sources.setdefault(dest, set()).add(va + pos)
 
               fixups = {binding["new_site"]: binding["new_target"] for binding in report["bindings"]}
               counts = Counter()
@@ -794,6 +859,41 @@ jobs:
                   if original[old:old + len(data) + 1] != data + b"\0":
                       return
                   classes.setdefault(meta, set()).add(data.decode("ascii"))
+
+              def joined_receiver(blob, address, index, literals, sources):
+                  """Confirm a matching receiver/slot independently on every direct incoming arm."""
+                  todo = [(index, blob[index:index+4], ())]
+                  slots = set()
+                  for _ in range(32):
+                      if not todo:
+                          return slots.pop() if len(slots) == 1 else None
+                      end, suffix, history = todo.pop()
+                      if end in history or len(history) >= 6 or len(suffix) > 96:
+                          return None
+                      start = end
+                      while start > 0 and address + start not in incoming and end - start + len(suffix) < 100:
+                          start -= 4
+                          if any(lo <= address + start < hi for lo, hi in literals):
+                              return None
+                      seq = blob[start:end] + suffix
+                      slot = receiver_slot(seq, len(seq)-4, 0, (), ())
+                      if slot is not None:
+                          slots.add(slot)
+                          continue
+                      edges = sources.get(start, ())
+                      if (start < 4 or not edges or len(edges) > 12
+                              or transfer_sources.get(address + start, set()) != {address + k for k in edges}):
+                          return None
+                      for edge in edges:
+                          op, = struct.unpack_from("<I", blob, edge)
+                          if op & 0xfc000000 != 0x14000000 and not conditional_branch(op):
+                              return None
+                          todo.append((edge, seq, history + (end,)))
+                      prev, = struct.unpack_from("<I", blob, start - 4)
+                      if (prev & 0xfc000000 != 0x14000000
+                              and prev & 0xfffffc1f not in (0xd61f0000, 0xd65f0000)):
+                          todo.append((start - 4, blob[start-4:start] + seq, history + (end,)))
+                  return None
 
               def branch_sources(blob, address, literals):
                   sources = {}
@@ -1265,6 +1365,8 @@ jobs:
                       word, = struct.unpack_from("<I", blob, index)
                       if word & 0xfffffc1f == 0xd61f0000:
                           counts["br_total"] += 1
+                          if receiver_slot(blob, index, address, incoming, literals) is not None:
+                              counts["br_receiver_slot"] += 1
                           if index in switches:
                               counts["bounded_switch_sites"] += 1
                           else:
@@ -1293,7 +1395,20 @@ jobs:
                               previous, = struct.unpack_from("<I", blob, index - 4)
                               if previous & 0xffc00000 == 0xf9400000 and previous & 31 == (word >> 5) & 31:
                                   counts["indirect_call_immediately_loads_target"] += 1
+                          before = len(object_sites)
                           target, kind = trace_call(blob, address, index, (word >> 5) & 31, literals, sources=sources)
+                          if len(object_sites) != before:
+                              site = object_sites[-1]
+                              observed = receiver_slot(blob, index, address, incoming, literals)
+                              if observed is None:
+                                  common = joined_receiver(blob, address, index, literals, sources)
+                                  if common == site["slot_offset"]:
+                                      observed = common
+                                      counts["receiver_join_agreed"] += 1
+                              if observed is not None and observed != site["slot_offset"]:
+                                  raise ValueError(f"Receiver slot disagrees with backward trace at {pc + slide:#x}")
+                              site["receiver_x0_verified"] = observed is not None
+                              counts["blr_receiver_slot" if observed is not None else "blr_receiver_unproven"] += 1
                           if target is None:
                               counts[f"unresolved_blr_{kind}"] += 1
                               continue
@@ -1690,6 +1805,10 @@ jobs:
                       continue
                   compared_slots.add((original_slot, slot))
                   counts["matching_slot_symbol"] += 1
+                  if site.get("receiver_x0_verified"):
+                      counts["matching_slot_with_receiver"] += 1
+                  else:
+                      counts["slot_receiver_unproven"] += 1
               counts["unique_matched_slots"] = len(compared_slots)
               return dict(counts)
 
@@ -1730,7 +1849,10 @@ jobs:
                   "cast_argument_unresolved", "cast_global_unrecognized", "cast_global_unavailable",
                   "cast_global_mismatch", "cast_argument_without_symbol", "stock_table_unresolved",
                   "stock_slot_outside_bound", "stock_header_unrecognized", "symbol_unavailable",
-                  "slot_symbol_mismatch", "stock_target_invalid") if slots.get(key)}
+                  "slot_symbol_mismatch", "stock_target_invalid", "slot_receiver_unproven") if slots.get(key)}
+              receivers = audit["blr_receiver_slot"] + audit["blr_receiver_unproven"]
+              if receivers != len(report.get("c21y_object_sites", [])) or receivers > calls:
+                  raise ValueError("Incomplete BLR receiver accounting")
               pairs = audit["indirect_unchanged_pair"]
               if not 0 <= pairs <= tracked <= calls:
                   raise ValueError("Inconsistent indirect ABI evidence")
@@ -1754,6 +1876,10 @@ jobs:
                   "br_identical_leaf_targets": audit["br_stub_identical_leaf"],
                   "br_component_targets": audit["br_stub_component"],
                   "br_kernel_targets_abi_pending": audit["br_stub_kernel"],
+                  "br_receiver_slot": audit["br_receiver_slot"],
+                  "receiver_join_agreed": audit["receiver_join_agreed"],
+                  "blr_receiver_slot": audit["blr_receiver_slot"],
+                  "blr_receiver_unproven": audit["blr_receiver_unproven"],
                   "direct_abi_pending": audit["direct_call_outside_known_code"],
                   "unchanged_blr_pairs": pairs,
                   "indirect_abi_pending": calls - pairs, "slot_blockers": unresolved_slots,
