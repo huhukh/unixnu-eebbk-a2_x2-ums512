@@ -368,6 +368,7 @@ jobs:
                   if values != {int(bindings[key], 16)}:
                       raise ValueError(f"Linked storage ABI symbol does not match {key}: {name}")
               print(f"Linked storage ABI symbols verified: {len(expected)}")
+              return count
 
 
           def constructor_slots(candidate, original, report, prelink):
@@ -425,7 +426,8 @@ jobs:
               def independent_alu(word, tracked):
                   # Logical immediates, bitfields, extracts, conditional select
                   # and multiply-add write only Rd (including its W alias).
-                  if (word & 0xbffffc00 in (0x0e040c00, 0x0e205800)
+                  if (word & 0xfffffc00 in (0x4f445400, 0x4e080c00) or word & 0xbfe0fc00 == 0x0ea01c00 or word & 0xfffffc00 == 0x4c008c00 or word & 0xffe00c00 == 0x3ca00800
+                          or word & 0xbffffc00 in (0x0e040c00, 0x0e205800)
                           or word & 0xbfe0fc00 == 0x0e201c00 or word & 0xfffffc00 == 0x9e670000
                           or word & 0xbf20fc00 == 0x0e208400 or word & 0xfffffc00 == 0x1e270000
                           or word & 0xffe00c00 == 0xfc000000 or word & 0xbffffc00 == 0x2e303800
@@ -556,7 +558,7 @@ jobs:
                   """Resolve one straight-line path, stopping at unknown definitions."""
                   operations = list(initial)
                   if budget is None:
-                      budget = [32]
+                      budget = [96]
                   origin = None
                   crossed_calls = 0
                   direct_source = None
@@ -575,7 +577,7 @@ jobs:
                               or insn & 0xfffffc1f in (0xd61f0000, 0xd65f0000)):
                           incoming = sources.get(pos + 4, ())
                           if len(incoming) > 1:
-                              if depth >= 6 or len(incoming) > budget[0]:
+                              if depth >= 9 or len(incoming) > budget[0]:
                                   return None, "join_limit"
                               budget[0] -= len(incoming)
                               agreed = None
@@ -605,11 +607,61 @@ jobs:
                                   or insn & 0x1f800000 == 0x13000000
                                   or (insn & 0x3fe00400 == 0x38400400 and rn != 31)
                                   or insn & 0xffc00000 == 0xfd400000
+                                  or insn & 0x9ff80c00 == 0x0f000400
+                                  or insn & 0x7f800000 == 0x72000000
+                                  or insn & 0x7fe0fc00 in (0x1ac02000, 0x1ac00800)
+                                  or insn & 0x3fe00c00 == 0x38400000
+                                  or insn & 0x3fe00410 == 0x3a400000
+                                  or (insn & 0x3fe00400 == 0x38000400 and rn != 31)
+                                  or (insn & 0x3fe00c00 == 0x38200800 and rn != 31)
+                                  or (insn & 0xffc00000 == 0xad000000 and rn not in (29, 31))
                                   or insn & 0x7f800000 in (0x12800000, 0x52800000, 0x72800000)
                                   or insn & 0x3fe00800 == 0x1a800000
                                   or insn & 0xffc00000 == 0xa9400000
                                   or insn & 0x7fe00000 == 0x1b000000):
                               continue
+                          if insn & 0x3fe00c00 == 0x38000000 and rn not in (29, 31) and pos >= 4:
+                              prior, = struct.unpack_from("<I", blob, pos - 4)
+                              if (prior & 0xffc003ff == (0x910003e0 | rn) and pos not in sources
+                                      and not any(lo <= address + pos - 4 < hi for lo, hi in literals)):
+                                  start = ((prior >> 10) & 4095) + ((((insn >> 12) & 511) ^ 256) - 256)
+                                  width = 1 << (insn >> 30)
+                                  if start + width <= stack_offset or start >= stack_offset + 8:
+                                      continue
+                                  return None, "stack_alias_overlap"
+                          # Compare FP-relative STUR against the spill using the nearest
+                          # frame setup. Reject a second frame or SP adjustment.
+                          if insn & 0x3fe00c00 == 0x38000000 and rn == 29:
+                              for loc, prior in backward_path(blob, address, pos, sources, literals):
+                                  adjustment = 0
+                                  if prior & 0xffc003ff == 0xd10003ff and loc >= 4:
+                                      adjustment = (prior >> 10) & 4095
+                                      prior, = struct.unpack_from("<I", blob, loc - 4)
+                                      if prior & 0xffc003ff != 0x910003fd:
+                                          return None, "stack_fp_adjustment"
+                                  if prior & 0xffc003ff == 0x910003fd:
+                                      start = adjustment + ((prior >> 10) & 4095) + ((((insn >> 12) & 511) ^ 256) - 256)
+                                      width = 1 << (insn >> 30)
+                                      if start + width > stack_offset and start < stack_offset + 8:
+                                          return None, "stack_fp_overlap"
+                                      break
+                                  if (prior & 0xfffffc1f in (0xd65f0000, 0xd61f0000)
+                                          or prior & 0xfc000000 == 0x14000000
+                                          or prior & 0x1f00001f == 0x1100001f and not prior & (1 << 29)
+                                          or prior & 0x3b8003e0 in (0x288003e0, 0x298003e0)
+                                          or prior & 0x3b2007e0 == 0x380007e0
+                                          or any(lo <= address + loc < hi for lo, hi in literals)):
+                                      return None, "stack_fp_boundary"
+                              else:
+                                  return None, "stack_fp_unknown"
+                              continue
+                          if insn & 0xffc00000 == 0x29000000 and rn not in (29, 31):
+                              continue
+                          if insn & 0xffc00000 == 0xad000000 and rn == 31:
+                              start = ((((insn >> 15) & 127) ^ 64) - 64) * 16
+                              if start + 32 <= stack_offset or start >= stack_offset + 8:
+                                  continue
+                              return None, "stack_vector_overlap"
                           if insn & 0x3b000000 == 0x39000000 and not insn & (1 << 26):
                               if rn != 31 or insn & 0x00c00000:
                                   continue
@@ -769,7 +821,10 @@ jobs:
                       if any(start <= pc < end for start, end in literals):
                           continue
                       word, = struct.unpack_from("<I", blob, index)
+                      if word & 0xfffffc1f == 0xd61f0000:
+                          counts["indirect_branches_pending"] += 1
                       if word & 0xfc000000 == 0x94000000:
+                          counts["direct_calls"] += 1
                           target, _ = emit.pc_relative_target(word, pc + slide)
                           require_executable(pc + slide, target)
                           if is_constructor(target):
@@ -791,6 +846,17 @@ jobs:
                           if target is None:
                               counts[f"unresolved_blr_{kind}"] += 1
                               continue
+                          # Only an immediately dominating ADR to preserved component
+                          # code is eligible for static ABI equivalence. The byte and
+                          # PC-relative checks in verify_code_and_storage are mandatory.
+                          if (index >= 4 and index not in sources
+                                  and not any(lo <= pc - 4 < hi for lo, hi in literals)
+                                  and previous & 0x9f000000 == 0x10000000
+                                  and previous & 31 == (word >> 5) & 31
+                                  and emit.pc_relative_target(previous, pc - 4)[0] + slide == target
+                                  and any(start <= target - slide < start + length
+                                          for _, start, length in code_ranges)):
+                              counts["indirect_unchanged_pair"] += 1
                           if kind in ("literal", "computed"):
                               require_executable(pc + slide, target)
                               counts[f"indirect_{kind}_fallthrough_target_verified"] += 1
@@ -802,12 +868,14 @@ jobs:
                           else:
                               counts["indirect_fallthrough_target_outside_selected_code"] += 1
                       elif word & 0x9f000000 == 0x90000000:
+                          counts["adrp_total"] += 1
                           if index + 8 > size or any(start <= pc + 4 < end for start, end in literals):
                               counts["adrp_requires_dataflow"] += 1
                               continue
                           destination_register = word & 31
                           use_index = index + 4
                           followed_branch = False
+                          split_path = False
                           seen_adrp = set()
                           for _ in range(96):
                               if use_index in seen_adrp:
@@ -817,6 +885,18 @@ jobs:
                                       start <= address + use_index < end for start, end in literals):
                                   break
                               next_word, = struct.unpack_from("<I", blob, use_index)
+                              if conditional_branch(next_word):
+                                  # One arm exits without using the page. Follow only
+                                  # an exact skip of RET X30, never an arbitrary jump.
+                                  dest, _ = emit.pc_relative_target(next_word, address + use_index)
+                                  if (dest == address + use_index + 8 and use_index + 12 <= size
+                                          and destination_register not in (0, 1, 30)
+                                          and struct.unpack_from("<I", blob, use_index + 4)[0] == 0xd65f03c0
+                                          and not any(lo <= address + use_index + 4 < hi for lo, hi in literals)):
+                                      followed_branch = True
+                                      use_index += 8
+                                      continue
+                                  split_path = True
                               if next_word & 0xfc000000 == 0x14000000 and len(seen_adrp) < 96:
                                   branch_target, _ = emit.pc_relative_target(next_word, address + use_index)
                                   branch_index = branch_target - address
@@ -833,7 +913,7 @@ jobs:
                                   use_index += 4
                                   continue
                               # FMOV Wd,Sn, LDUR Q and LDAXR Wt have distinct register effects.
-                              if ((next_word & 0xfffffc00 == 0x889ffc00
+                              if (next_word & 0xffe08400 == 0x6e000000 or next_word & 0xbffffc00 == 0x0f08a400 or (next_word & 0xfffffc00 == 0x889ffc00
                                       and destination_register not in (next_word & 31, (next_word >> 5) & 31))
                                     or (next_word & 0xffe0fc00 == 0x8800fc00 and destination_register not in
                                         (next_word & 31, (next_word >> 5) & 31, (next_word >> 16) & 31))
@@ -962,6 +1042,8 @@ jobs:
                               target = page + displacement
                               mapped = any(seg["va"] <= target <= seg["va"] + seg["size"] - width
                                            for seg in destination)
+                          if split_path:
+                              counts["adrp_alternate_edge_pending"] += 1
                           region = "mapped" if mapped else "unmapped"
                           key = f"{scope}_adrp_{operation}_{region}"
                           counts[key] += 1
@@ -1142,8 +1224,8 @@ jobs:
               return dict(counts)
 
 
-          def qualify_prelink(report, audit):
-              """Require full kit proofs as well as the independent board checks."""
+          def qualify_prelink(report, audit, slots, verified_encodings, static_fixups):
+              """Finalize this candidate after recomputing coverage from its verified bytes."""
               tracked = sum(audit[key] for key in (
                   "indirect_literal_fallthrough_target_verified",
                   "indirect_computed_fallthrough_target_verified",
@@ -1156,15 +1238,42 @@ jobs:
                   raise ValueError("Missing or duplicate indirect call coverage")
               unmapped = sum(value for key, value in audit.items() if key.endswith("_unmapped"))
               pending = audit["adrp_requires_dataflow"]
-              relocation = (report.get("instruction_relocation_complete") is True
-                            and report.get("register_dataflow_qualified") is True
-                            and pending == 0 and unmapped == 0)
-              # Fall-through witnesses do not certify alternate control-flow paths
-              # or the calling convention of an indirect destination.
-              abi = (report.get("abi_qualified") is True and tracked == calls
-                     and audit["direct_call_outside_known_code"] == 0)
+              covered = sum(n for k, n in audit.items()
+                            if "_adrp_" in k and k.endswith(("_mapped", "_unmapped")))
+              if covered + pending != audit["adrp_total"]:
+                  raise ValueError("ADRP coverage inconsistent")
+              if audit["direct_calls"] != (audit["direct_call_into_selected_code"]
+                                            + audit["direct_call_outside_known_code"]):
+                  raise ValueError("Direct call coverage inconsistent")
+              if not (verified_encodings == report["pc_relative_encodings_preserved"] > 0
+                      and static_fixups == len(report["bindings"]) > 0 and audit["adrp_total"] > 0
+                      and audit["direct_calls"] > 0 and calls > 0):
+                  raise ValueError("Missing mandatory C21Y input coverage")
+              # Split paths and indirect jumps are not settled by a mapped first use.
+              flow = (pending == unmapped == audit["adrp_alternate_edge_pending"] == 0
+                      and audit["indirect_branches_pending"] == 0)
+              relocation = flow and covered == audit["adrp_total"]
+              unresolved_slots = {key: slots[key] for key in (
+                  "cast_argument_unresolved", "cast_global_unrecognized", "cast_global_unavailable",
+                  "cast_global_mismatch", "cast_argument_without_symbol", "stock_table_unresolved",
+                  "stock_slot_outside_bound", "stock_header_unrecognized", "symbol_unavailable",
+                  "slot_symbol_mismatch", "stock_target_invalid") if slots.get(key)}
+              pairs = audit["indirect_unchanged_pair"]
+              if not 0 <= pairs <= tracked <= calls:
+                  raise ValueError("Inconsistent indirect ABI evidence")
+              # Original caller and callee code must both survive at the same relative
+              # address. A vtable symbol or an executable target alone cannot prove ABI.
+              abi = (pairs == tracked == calls and not unresolved_slots
+                     and audit["direct_call_outside_known_code"] == audit["indirect_branches_pending"] == 0
+                     and slots.get("matching_slot_symbol", 0) == slots.get("nominal_type", 0) > 0
+                     and slots.get("safe_metacast", 0) > 0)
               return {
                   "candidate_sha256": report["candidate_sha256"],
+                  "register_dataflow_qualified": flow,
+                  "adrp_split_paths_pending": audit["adrp_alternate_edge_pending"],
+                  "indirect_branches_pending": audit["indirect_branches_pending"],
+                  "direct_abi_pending": audit["direct_call_outside_known_code"],
+                  "indirect_abi_pending": calls - pairs, "slot_blockers": unresolved_slots,
                   "adrp_pending": pending, "unmapped": unmapped,
                   "indirect_calls": calls, "fallthrough_targets": tracked,
                   "without_fallthrough_target": calls - tracked,
@@ -1172,7 +1281,7 @@ jobs:
                   "object_sources": {k: v for k, v in audit.items() if k.startswith("object_origin_")},
                   "instruction_relocation_complete": relocation,
                   "abi_qualified": abi,
-                  "loadable": relocation and abi and report.get("loadable") is True,
+                  "loadable": relocation and abi,
               }
 
 
@@ -1202,14 +1311,12 @@ jobs:
               audit = audit_call_boundaries(candidate, original, report, native_prelink, emit_prelink, ctors)
               print(f"Call and register audit: {dict(audit)}", flush=True)
               bindings = json.loads(args.bindings.read_text(encoding="utf-8"))
-              verify_code_and_storage(candidate, original, report, bindings, native_prelink, emit_prelink)
+              verified = verify_code_and_storage(candidate, original, report, bindings, native_prelink, emit_prelink)
               slots = inspect_object_slots(candidate, original, report, native_prelink, emit_prelink)
               print(f"Nominal object dispatch: {slots}", flush=True)
-              qualification = qualify_prelink(report, audit)
+              qualification = qualify_prelink(report, audit, slots, verified, sum(counts.values()))
               qualification["nominal_dispatch"] = slots
-              if any(slots.get(key) for key in ("slot_symbol_mismatch", "stock_target_invalid", "cast_global_mismatch")):
-                  qualification["abi_qualified"] = False
-                  qualification["loadable"] = False
+              report["register_dataflow_qualified"] = qualification["register_dataflow_qualified"]
               report["c21y_validation"] = qualification
               for key in ("instruction_relocation_complete", "abi_qualified", "loadable"):
                   report[key] = qualification[key]
