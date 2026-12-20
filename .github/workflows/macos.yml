@@ -410,6 +410,59 @@ jobs:
                       return True
                   return word & 0x7f800000 == 0x29000000 and (word >> 10) & 31 != tracked
 
+              def trace_call(blob, address, index, register, literals):
+                  """Resolve one straight-line path, stopping at unknown definitions."""
+                  operations = []
+                  origin = None
+                  for pos in range(index - 4, max(-4, index - 65 * 4), -4):
+                      if any(start <= address + pos < end for start, end in literals):
+                          break
+                      insn, = struct.unpack_from("<I", blob, pos)
+                      rd, rn = insn & 31, (insn >> 5) & 31
+                      pc = address + pos + slide
+                      if rd == register and insn & 0x1f000000 == 0x10000000:
+                          origin, _ = emit.pc_relative_target(insn, pc)
+                          break
+                      if rd == register and insn & 0xff000000 == 0x58000000:
+                          immediate = (insn >> 5) & 0x7ffff
+                          slot = pc + ((immediate ^ 0x40000) - 0x40000) * 4
+                          origin = fixups.get(slot)
+                          if not operations:
+                              return origin, "literal"
+                          break
+                      if rd == register and insn & 0xffc00000 == 0xf9400000:
+                          operations.append(("load", ((insn >> 10) & 4095) * 8))
+                          register = rn
+                      elif rd == register and insn & 0xff800000 == 0x91000000:
+                          shift = 12 if insn & (1 << 22) else 0
+                          operations.append(("add", ((insn >> 10) & 4095) << shift))
+                          register = rn
+                      elif rd == register and insn & 0xffe0ffe0 == 0xaa0003e0:
+                          register = (insn >> 16) & 31
+                      elif insn == 0xd503201f or independent_memory(insn, register):
+                          continue
+                      elif rd != register and (
+                              insn & 0x7fe0ffe0 == 0x2a0003e0
+                              or insn & 0x7f800000 in (0x12800000, 0x52800000, 0x72800000)
+                              or insn & 0x1f800000 == 0x11000000
+                              or insn & 0x1f000000 == 0x10000000):
+                          continue
+                      else:
+                          break
+                      if register == 31:
+                          return None, "stack_or_zero"
+                  if origin is None:
+                      loads = sum(op == "load" for op, _ in operations)
+                      return None, "multiple_loads" if loads > 1 else "load" if loads else "register"
+                  value = origin
+                  for op, delta in reversed(operations):
+                      value += delta
+                      if op == "load":
+                          value = fixups.get(value)
+                          if value is None:
+                              return None, "missing_fixup"
+                  return value, "load" if any(op == "load" for op, _ in operations) else "computed"
+
               for name, address, size in code_ranges:
                   offset = prelink.backed_offset(destination, address + slide, size, len(candidate))
                   blob = candidate[offset:offset + size]
@@ -436,89 +489,13 @@ jobs:
                               previous, = struct.unpack_from("<I", blob, index - 4)
                               if previous & 0xffc00000 == 0xf9400000 and previous & 31 == (word >> 5) & 31:
                                   counts["indirect_call_immediately_loads_target"] += 1
-                          # Walk backwards across register-only argument setup.
-                          # A matching MOV aliases the tracked target; writes to
-                          # that target by any other instruction stop the walk.
-                          target_register = (word >> 5) & 31
-                          if target_register == 31:
-                              continue
-                          load_index = index - 4
-                          ldr = None
-                          address_target = None
-                          for _ in range(16):
-                              if load_index < 0 or any(
-                                      start <= address + load_index < end for start, end in literals):
-                                  break
-                              instruction, = struct.unpack_from("<I", blob, load_index)
-                              output_register = instruction & 31
-                              if output_register == target_register and instruction & 0x9f000000 == 0x10000000:
-                                  address_target, _ = emit.pc_relative_target(instruction, address + load_index + slide)
-                                  break
-                              if (output_register == target_register and instruction & 0xff800000 == 0x91000000
-                                      and load_index >= 4 and not any(
-                                          start <= address + load_index - 4 < end for start, end in literals)):
-                                  page_word, = struct.unpack_from("<I", blob, load_index - 4)
-                                  if (page_word & 0x9f000000 == 0x90000000 and page_word & 31 != 31
-                                          and page_word & 31 == (instruction >> 5) & 31):
-                                      page, _ = emit.pc_relative_target(page_word, address + load_index + slide - 4)
-                                      shift = 12 if instruction & (1 << 22) else 0
-                                      address_target = page + (((instruction >> 10) & 4095) << shift)
-                                  break
-                              if (output_register == target_register
-                                      and (instruction & 0xffc00000 == 0xf9400000
-                                           or instruction & 0xff000000 == 0x58000000)):
-                                  ldr = instruction
-                                  break
-                              mov = instruction & 0x7fe0ffe0 == 0x2a0003e0
-                              if mov and output_register == target_register:
-                                  source_register = (instruction >> 16) & 31
-                                  if not instruction & (1 << 31) or source_register == 31:
-                                      break
-                                  target_register = source_register
-                              elif instruction != 0xd503201f and not independent_memory(instruction, target_register) and not (
-                                      output_register != target_register
-                                      and (mov or instruction & 0x7f800000 in (
-                                          0x12800000, 0x52800000, 0x72800000)
-                                           or instruction & 0x7f800000 == 0x11000000)):
-                                  break
-                              load_index -= 4
-                          if address_target is not None:
-                              require_executable(pc + slide, address_target)
-                              counts["indirect_computed_fallthrough_target_verified"] += 1
-                              continue
-                          if ldr is None:
-                              continue
-                          load_pc = address + load_index + slide
-                          if ldr & 0xff000000 == 0x58000000:
-                              immediate = (ldr >> 5) & 0x7ffff
-                              displacement = (immediate ^ 0x40000) - 0x40000
-                              literal_target = fixups.get(load_pc + displacement * 4)
-                              if literal_target is not None:
-                                  require_executable(pc + slide, literal_target)
-                                  counts["indirect_literal_fallthrough_target_verified"] += 1
-                              continue
-                          if load_index < 4 or any(
-                                  start <= address + load_index - 4 < end for start, end in literals):
-                              continue
-                          adrp, = struct.unpack_from("<I", blob, load_index - 4)
-                          page_pc = load_pc - 4
-                          address_offset = 0
-                          if (adrp & 0xffc00000 == 0x91000000 and load_index >= 8
-                                  and not any(start <= address + load_index - 8 < end for start, end in literals)):
-                              add = adrp
-                              adrp, = struct.unpack_from("<I", blob, load_index - 8)
-                              if (add >> 5) & 31 != adrp & 31 or add & 31 != (ldr >> 5) & 31 or add & 31 == 31:
-                                  continue
-                              page_pc -= 4
-                              address_offset = (add >> 10) & 4095
-                          elif (ldr >> 5) & 31 != adrp & 31:
-                              continue
-                          if adrp & 0x9f000000 != 0x90000000 or adrp & 31 == 31:
-                              continue
-                          page, _ = emit.pc_relative_target(adrp, page_pc)
-                          slot = page + address_offset + ((ldr >> 10) & 4095) * 8
-                          target = fixups.get(slot)
+                          target, kind = trace_call(blob, address, index, (word >> 5) & 31, literals)
                           if target is None:
+                              counts[f"unresolved_blr_{kind}"] += 1
+                              continue
+                          if kind in ("literal", "computed"):
+                              require_executable(pc + slide, target)
+                              counts[f"indirect_{kind}_fallthrough_target_verified"] += 1
                               continue
                           require_executable(pc + slide, target)
                           if any(start + slide <= target < start + slide + length
@@ -572,7 +549,9 @@ jobs:
                                   and destination_register not in (
                                       next_word & 31, (next_word >> 5) & 31, (next_word >> 16) & 31)
                               )
+                              simd_duplicate = next_word & 0xffe0fc00 == 0x4e000c00
                               if not (next_word == 0xd503201f or writes_other_register or alu_other
+                                      or simd_duplicate
                                       or writes_other_address or copies_to_other_register
                                       or arithmetic_on_other_register or conditional_fallthrough
                                       or independent_memory(next_word, destination_register)):
@@ -639,8 +618,9 @@ jobs:
                   "indirect_fallthrough_target_outside_selected_code",
               ))
               calls = audit["indirect_call_requires_target_analysis"]
-              if tracked > calls:
-                  raise ValueError("Duplicate indirect call coverage")
+              unresolved = {key: count for key, count in audit.items() if key.startswith("unresolved_blr_")}
+              if tracked + sum(unresolved.values()) != calls:
+                  raise ValueError("Missing or duplicate indirect call coverage")
               unmapped = sum(value for key, value in audit.items() if key.endswith("_unmapped"))
               pending = audit["adrp_requires_dataflow"]
               relocation = (report.get("instruction_relocation_complete") is True
@@ -655,6 +635,7 @@ jobs:
                   "adrp_pending": pending, "unmapped": unmapped,
                   "indirect_calls": calls, "fallthrough_targets": tracked,
                   "without_fallthrough_target": calls - tracked,
+                  "unresolved_by_source": unresolved,
                   "instruction_relocation_complete": relocation,
                   "abi_qualified": abi,
                   "loadable": relocation and abi and report.get("loadable") is True,
