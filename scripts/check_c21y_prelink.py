@@ -1,0 +1,341 @@
+"""Run the C21Y instruction and qualification regression cases with a local XnuPrelink kit."""
+import struct
+import sys
+from types import SimpleNamespace
+
+import c21y_prelink as audit
+
+if not __debug__:
+    raise SystemExit("Regression checks require Python assertions")
+sys.path.insert(0, sys.argv[1])
+import emit_prelink
+original = bytes(32)
+source = [dict(name="__PRELINK_INFO", va=0, filesize=4),dict(name="__TEXT",va=4096,size=4096)]
+code = [dict(name="__TEXT_EXEC", va=0x1000, filesize=8, size=8, initprot=5)]
+entry = dict(CFBundleIdentifier="driver", _PrelinkExecutableLoadAddr=4)
+report = dict(components=["driver"], slide=0, bindings=[], known_inline_data=[])
+def run(words):
+    candidate = struct.pack("<" + "I" * len(words), *words)
+    code[0].update(filesize=len(candidate), size=len(candidate))
+    prelink = SimpleNamespace(
+        macho=lambda image, at=0: {"segments": code if at or image is candidate else source},
+        backed_offset=lambda segments, va, size, length: va if va < 32 else 0,
+        unserialize_xml=lambda data: {"_PrelinkInfoDictionary": [entry]},
+    )
+    return audit.audit_call_boundaries(candidate, original, report, prelink, emit_prelink)
+assert run((0x90000000, 0xf9400401))["adjacent_adrp_ldr_unmapped"] == 1
+assert run((0x94000000, 0xd503201f))["direct_call_into_selected_code"] == 1
+try:
+    run((0x94000002, 0xd503201f))
+except ValueError as error:
+    assert "non-executable or unbacked" in str(error)
+else:
+    raise AssertionError("unbacked target accepted")
+print("PASS: unmapped ADRP/LDR and direct-call executable range checks")
+assert run((0x90000000, 0xb9400401))["adjacent_adrp_ldr_mapped"] == 1
+assert run((0x90000000, 0x79000401))["adjacent_adrp_str_mapped"] == 1
+report["bindings"] = [{"new_site": 0x1008, "new_target": 0x1000}]
+assert run((0x58000040, 0xd63f0000))["indirect_literal_fallthrough_target_verified"] == 1
+assert run((0x58000041, 0xd63f0000))["indirect_literal_fallthrough_target_verified"] == 0
+print("PASS: scaled 16/32-bit operands and literal call register matching")
+
+assert run((0x90000000, 0xfd400001))["adjacent_adrp_ldr_mapped"] == 1
+assert run((0x90000000, 0x3dc00001))["adjacent_adrp_ldr_unmapped"] == 1
+assert run((0x90000000, 0x7dc00001))["adrp_requires_dataflow"] == 1
+print("PASS: SIMD width, segment boundary and reserved encoding")
+
+report["bindings"] = [{"new_site": 0x1010, "new_target": 0x1000}]
+assert run((0x90000000, 0x91004001, 0xf9400022, 0xd63f0040))["indirect_fallthrough_target_in_selected_code"] == 1
+assert run((0x90000000, 0x91004001, 0xf9400022, 0xd63f0000))["indirect_fallthrough_target_in_selected_code"] == 0
+assert run((0x90000000, 0x52800001, 0xb9400002))["fallthrough_adrp_ldr_mapped"] == 1
+assert run((0x90000000, 0x52800000, 0xb9400002))["adrp_requires_dataflow"] == 1
+print("PASS: ADD/LDR/BLR target chain and ADRP register clobber")
+assert run((0x90000000, 0xb9800401))["adjacent_adrp_ldr_mapped"] == 1
+assert run((0x90000000, 0xf85ff001))["adjacent_adrp_ldur_unmapped"] == 1
+assert run((0x90000000, 0x29400801))["adjacent_adrp_ldp_mapped"] == 1
+assert run((0x90000000, 0xa9400801))["adjacent_adrp_ldp_unmapped"] == 1
+assert run((0x90000000, 0x91400401))["adjacent_adrp_add_unmapped"] == 1
+print("PASS: sign-extending load, signed offset, paired widths and shifted ADD")
+assert run((0x90000000, 0xb4000041, 0xb9400002, 0xd503201f))["fallthrough_adrp_ldr_mapped"] == 1
+assert run((0x90000000, 0x91004001, 0xf9400022, 0xaa0203e3, 0x52800004, 0xd63f0060))["indirect_fallthrough_target_in_selected_code"] == 1
+assert run((0x90000000, 0x91004001, 0xf9400022, 0x2a0203e3, 0x52800004, 0xd63f0060))["indirect_fallthrough_target_in_selected_code"] == 0
+assert run((0x90000000, 0x91004001, 0xf9400022, 0xaa0203e3, 0x52800003, 0xd63f0060))["indirect_fallthrough_target_in_selected_code"] == 0
+print("PASS: conditional fall-through, MOV alias, narrowing and register clobber")
+assert run((0x90000000, 0xf9400041, 0xf9400002))["fallthrough_adrp_ldr_mapped"] == 1
+assert run((0x90000000, 0xf9400040, 0xf9400002))["adrp_requires_dataflow"] == 1
+assert run((0x90000000, 0xa9400041, 0xf9400002))["adrp_requires_dataflow"] == 1
+assert run((0x90000000, 0x91004001, 0xf9400022, 0xf9400083, 0xd63f0040))["indirect_fallthrough_target_in_selected_code"] == 1
+assert run((0x90000000, 0x91004001, 0xf9400022, 0xf9400082, 0xd63f0040))["indirect_fallthrough_target_in_selected_code"] == 0
+print("PASS: unrelated memory operations, pair clobber and overwritten call target")
+assert run((0x10000000, 0xd63f0000))["indirect_computed_fallthrough_target_verified"] == 1
+assert run((0x90000000, 0x91000002, 0xd63f0040))["indirect_computed_fallthrough_target_verified"] == 1
+assert run((0x90000000, 0x91000022, 0xd63f0040))["indirect_computed_fallthrough_target_verified"] == 0
+assert run((0x90000000, 0x14000002, 0x52800000, 0xf9400002))["local_branch_adrp_ldr_mapped"] == 1
+assert run((0x90000000, 0x94000002, 0x52800000, 0xf9400002))["adrp_requires_dataflow"] == 1
+print("PASS: computed call target and local branch propagation")
+report["bindings"] = [{"new_site": 0x1020, "new_target": 0x1040}, {"new_site": 0x1048, "new_target": 0x1000}]
+assert run((0x90000000, 0xf9401001, 0xf9400422, 0xd63f0040))["indirect_fallthrough_target_in_selected_code"] == 1
+report["bindings"].pop()
+assert run((0x90000000, 0xf9401001, 0xf9400422, 0xd63f0040))["unresolved_blr_missing_fixup"] == 1
+assert run((0xf9401001, 0xf9400422, 0xd63f0040))["unresolved_blr_multiple_loads"] == 1
+print("PASS: chained fixups, missing second fixup and unknown object base")
+report["bindings"] = [{"new_site": 0x1020, "new_target": 0x1040}, {"new_site": 0x1048, "new_target": 0x1000}]
+assert run((0x90000000, 0xf9401001, 0xb4000041, 0xf9400422, 0xd63f0040))["indirect_fallthrough_target_in_selected_code"] == 1
+assert run((0x90000000, 0xf9401001, 0xa9400823, 0xd63f0040))["indirect_fallthrough_target_in_selected_code"] == 1
+assert run((0xf9400001, 0xf9400422, 0xd63f0040))["unresolved_blr_zero_base_then_slot"] == 1
+assert run((0x90000000, 0xf9401001, 0x94000001, 0xf9400422, 0xd63f0040))["unresolved_blr_load"] == 1
+print("PASS: conditional and paired loads, unknown table base, call barrier")
+run((0x94000001, 0xf9400001, 0xf9400422, 0xd63f0040))
+site, = report["c21y_object_sites"]
+assert site["source_callee"] == 0x1004 and site["slot_offset"] == 8 and site["origin"] == "direct_result_x0"
+run((0xd63f0100, 0xaa0003f3, 0x94000001, 0xf9400261, 0xf9400422, 0xd63f0040))
+site, = report["c21y_object_sites"]
+assert site["crossed_calls"] == 1 and site["origin"] == "indirect_result_x0"
+assert site["source_callee"] is None
+print("PASS: direct and indirect X0 provenance and callee-saved paths")
+assert run((0x90000000, 0xd3407c42, 0xd63f0000))["indirect_computed_fallthrough_target_verified"] == 1
+assert run((0x90000000, 0xd3407c40, 0xd63f0000))["indirect_computed_fallthrough_target_verified"] == 0
+print("PASS: bitfield register preservation and clobber")
+
+run((0x90000001, 0x14000002, 0xd65f03c0, 0x94000001, 0xf9400001, 0xf9400422, 0xd63f0040))
+site, = report["c21y_object_sites"]
+assert site["x1_candidate"] == 0x1000
+run((0x90000001, 0xb4000063, 0x14000002, 0xd65f03c0, 0x94000001, 0xf9400001, 0xf9400422, 0xd63f0040))
+site, = report["c21y_object_sites"]
+# Both edges carry the same X1. Now overwrite X1 on one edge only.
+assert site["x1_candidate"] == 0x1000
+run((0x90000001, 0xb4000083, 0xb0000001, 0x14000002, 0xd65f03c0, 0x94000001, 0xf9400001, 0xf9400422, 0xd63f0040))
+site, = report["c21y_object_sites"]
+assert site["x1_candidate"] is None and site["x1_source"]=="join_unproven"
+assert run((0x90000000, 0x4f00e400, 0xf9400002))["fallthrough_adrp_ldr_mapped"] == 1
+assert run((0x90000000, 0x9acb0d20, 0xf9400002))["adrp_requires_dataflow"] == 1
+print("PASS: single predecessor, conflicting branches, vector immediate and division clobber")
+
+
+for ins,expected in [
+ ((0x90000002,0xf9000be2,0xf9400be1),4096),
+ ((0x90000002,0xf9000be2,0xb90013e3,0xf9400be1),None),
+ ((0x90000002,0xf9000be2,0xd10043ff,0xf9400be1),None),
+ ((0x90000002,0xa9010be3,0xa94107e3),4096)]:
+ run(ins+(0x94000001,0xf9400001,0xf9400422,0xd63f0040))
+ site,=report["c21y_object_sites"]
+ assert site["x1_candidate"]==expected,(ins,site)
+print("PASS: stack reload, partial overwrite, SP update, paired spill")
+assert run((0x90000013,0x94000001,0xf9400262))['fallthrough_adrp_ldr_mapped']==1
+assert run((0x90000009,0x94000001,0xf9400122))['adrp_requires_dataflow']==1
+assert run((0x90000013,0xd63f0260,0xf9400262))['adrp_requires_dataflow']==1
+assert run((0x90000013,0xd63f0100,0xf9400262))['fallthrough_adrp_ldr_mapped']==1
+print("PASS: BL/BLR preserved register, volatile register and BLR operand")
+assert run((0xf9400262,0xd65f03c0,0x90000013,0x17fffffd))['local_branch_adrp_ldr_mapped']==1
+assert run((0x90000013,0x14000001,0x17ffffff))['adrp_requires_dataflow']==1
+print('PASS: backward ADRP use and cycle rejection')
+from collections import Counter
+q=audit.qualify_prelink
+r=dict(candidate_sha256="fixture",pc_relative_encodings_preserved=4,bindings=[1],loadable=False,abi_qualified=False,instruction_relocation_complete=False)
+a=Counter(adrp_total=1,adjacent_adrp_add_mapped=1,direct_calls=1,direct_call_into_selected_code=1,indirect_call_requires_target_analysis=1,indirect_computed_fallthrough_target_verified=1,indirect_unchanged_pair=1)
+slots=dict(matching_slot_symbol=1,nominal_type=1,safe_metacast=1)
+assert q(r,a,slots,4,1)['loadable']
+r.update(loadable=True,abi_qualified=True,instruction_relocation_complete=True)
+for k in ['adrp_alternate_edge_pending','indirect_branches_pending','indirect_unchanged_pair']:
+ b=a.copy()
+ b[k]=1-b[k]
+ b['br_total']=b['indirect_branches_pending']
+ assert not q(r,b,slots,4,1)['loadable']
+assert not q(r,a,dict(slots,cast_argument_unresolved=1),4,1)['loadable']
+for k in ['adrp_total','direct_calls','indirect_call_requires_target_analysis']:
+ b=a.copy()
+ b[k]+=1
+ try: q(r,b,slots,4,1)
+ except ValueError: pass
+ else: raise AssertionError(k)
+assert run((0x90000003,0xb5000041,0xd65f03c0,0x91000063))['local_branch_adrp_add_mapped']==1
+assert run((0x90000003,0xb5000041,0xd503201f,0x91000063))['adrp_alternate_edge_closed']==1
+print("PASS: positive and negative qualification, stale flags, coverage gaps and return arm")
+for alias,expected in [(0x910043e8,None),(0x910083e8,4096)]:
+ run((0x90000002,0xf9000be2,alias,0xf800011f,0xf9400be1,0x94000001,0xf9400001,0xf9400422,0xd63f0040))
+ site,=report["c21y_object_sites"]
+ assert site["x1_candidate"]==expected,site
+for fp,expected in [(0x910043fd,None),(0x910083fd,4096)]:
+ run((fp,0x90000002,0xf9000be2,0xf80003bf,0xf9400be1,0x94000001,0xf9400001,0xf9400422,0xd63f0040))
+ site,=report["c21y_object_sites"]
+ assert site["x1_candidate"]==expected,site
+print("PASS: SP alias and frame overlap")
+assert run((0x90000013,0x94000001,0x91000268,0xd63f0100))['indirect_callee_saved_witnesses']==1
+assert run((0x90000013,0x94000001,0xf9400268,0xd63f0100))['indirect_callee_saved_witnesses']==0
+switch=(0x39400908,0x7100051f,0x54000108,0x9000000b,0x9100b16b,0x10000009,0xb8a8796a,0x8b0a0129,0xd61f0120,0xd65f03c0,0xd65f03c0,16,20)
+assert run(switch)['bounded_switch_sites']==1
+assert run(switch[:-1]+(21,))['indirect_branches_pending']==1
+assert run(switch[:-1]+(84,))['indirect_branches_pending']==1
+assert run((0xd503201f,)+switch[1:])['indirect_branches_pending']==1
+print("PASS: bounded switch, invalid index guard, alignment, bounds and callee-saved fallthrough")
+edge=run((0x90000013,0xb5000041,0xd65f03c0,0xf9400260))
+assert edge['local_branch_adrp_ldr_mapped']==1
+edge=run((0x90000013,0xb5000061,0xd65f03c0,0xd503201f,0xf9400260))
+assert edge['taken_edge_adrp_ldr_mapped']==1 and edge['adrp_alternate_edge_closed']==1
+print("PASS: taken-edge witness with proven return")
+
+def stub(prot=1, incoming=(), target=0x3010, kind="component", sym="foo", ptr=None, instr=0xf9400210):
+    seg=lambda addr,flags:dict(va=addr,filesize=0x80,initprot=flags)
+    image=struct.pack("<III",0x90000010,instr,0xd61f0200)
+    stubkit=SimpleNamespace(backed_offset=lambda *args:0)
+    return audit.verify_br_stub(image,8,0x1008,0x2000,incoming,[],
+        struct.pack("<Q",ptr if ptr is not None else target),struct.pack("<Q",0x1010),
+        [seg(0x3000,prot),seg(0x3010,5)],[seg(0x1010,5)],
+        {0x3000:dict(site=0x1000,target=0x1010,new_target=target,kind=kind)},[("sample",0x1010,8)],
+        stubkit,lambda:({0x1010:['foo']},{target:[sym]}))
+assert stub()=="component"
+assert stub(kind='kernel')=='kernel'
+assert stub(kind='kernel',sym='bar') is None
+assert stub(prot=3) is None and stub(incoming={0x1004}) is None
+assert stub(target=0x3014) is None and stub(target=0x3011) is None
+assert stub(instr=0xf9400211) is None
+try:stub(ptr=1)
+except ValueError:pass
+else:raise AssertionError("stale pointer")
+b=a.copy()
+b.update(br_total=1,br_stub_kernel=1)
+assert not q(r,b,slots,4,1)['abi_qualified']
+b['br_total']=2
+try:q(r,b,slots,4,1)
+except ValueError:pass
+else:raise AssertionError('missing BR')
+print("PASS: stub target, alias, execution, slot bytes, branch counts, ABI veto")
+def compact_case(old=b'\x00\x01', current=b'\x00\x01',prot=1,wide=False,reorder=False,invalid=False):
+    ops=(0x39400908,0x7100051f,0x54000108,0xb000000b,0x9100016b,0x10000089,0x3868696a,0x8b0a0929,0xd61f0120,0xd65f03c0,0xd65f03c0)
+    if wide:
+        ops=(0xd503201f,0xf100051f,0x54000108,0xb000000b,0x9100016b,0x10000089,0x7868796a,0x8b0a0929,0xd61f0120,0xd65f03c0,0xd65f03c0)
+        if reorder:
+            ops=ops[:1]+ops[3:5]+(ops[1],0x540000c8)+ops[5:]
+        if invalid:
+            ops=ops[:1]+(0x7100051f,)+ops[2:]
+    raw=struct.pack("<11I",*ops)
+    data=raw+current
+    code[0].update(filesize=len(raw),size=len(raw))
+    table=dict(name="__DATA_CONST",va=0x2000,filesize=len(current),size=len(current),initprot=prot)
+    mock=SimpleNamespace(macho=lambda image,at=0:{"segments":code+[table] if at or image is data else source+[table]},
+        backed_offset=lambda segments,va,size,length:len(raw) if va==0x2000 else (va if va<32 else 0),
+        unserialize_xml=lambda data:{"_PrelinkInfoDictionary":[entry]})
+    return audit.audit_call_boundaries(data,bytes(len(raw))+old,report,mock,emit_prelink)
+assert compact_case()['bounded_switch_sites']==1
+assert compact_case(old=b'\x00\x00')['indirect_branches_pending']==1
+assert compact_case(prot=3)['indirect_branches_pending']==1
+assert compact_case(old=b'\xff\xff',current=b'\xff\xff')['indirect_branches_pending']==1
+print('PASS: compact switch, immutable data, byte identity and target bounds')
+
+for ending,kind in [(0x52800003,"closed"),(0x14000000,"pending"),(0xd63f0100,"pending"),(0xf9400063,"closed"),(0xf97ffc63,"pending"),(0xd65f03c0,"closed")]:
+    branch=run((0x90000003,0xb5000041,0x91000063,ending))
+    assert branch['adrp_alternate_edge_'+kind]==1,(ending,branch)
+def leaf(x,y=None,prot=5):
+    data=lambda words:struct.pack("<%dI"%len(words),*words)
+    seg=[dict(va=0,initprot=prot,filesize=len(x)*4)]
+    return audit.same_register_leaf(data(x),data(y or x),seg,seg,0,0,SimpleNamespace(backed_offset=lambda seg,va,n,total:va))
+ret=0xd65f03c0
+assert leaf([ret]) and leaf([0x52800000,ret])
+assert not leaf([0x52800000,ret],[0x52800020,ret])
+for w in (0xd538d080,0xf9400400,0x94000000,0xd63f0100,0xd2800013,0x910003e0):
+    assert not leaf([w,ret]),hex(w)
+assert not leaf([ret],prot=7) and not leaf([0xd503201f])
+print("PASS: matching and differing leaf functions, SP and memory rejection, alternate exits and loops")
+copy_guard=(0xd503201f,0x7100053f,0x54000128,0x2a0903e8,0x9000000b,0x9100c16b,0x10000009,0xb8a8796a,0x8b0a0129,0xd61f0120,0xd65f03c0,0xd65f03c0,16,20)
+assert run(copy_guard)['bounded_switch_sites']==1
+assert run(copy_guard[:3]+(0xaa0903e8,)+copy_guard[4:])['indirect_branches_pending']==1
+assert run(copy_guard[:3]+(0x2a1003e8,)+copy_guard[4:])['indirect_branches_pending']==1
+print('PASS: copied W index, wrong source register and X alias')
+def paired(ops, changed=False, incoming=(), literal=(), ptr=0x1010, prot=1, kind="component",target=0x3010):
+    code=struct.pack('<%dI'%len(ops),*ops)
+    old=bytearray(code.ljust(32,b'\0')+struct.pack('<Q',ptr))
+    new=code.ljust(32,b'\0')+struct.pack('<Q',target)
+    if changed: old[1]^=4
+    kit=SimpleNamespace(backed_offset=lambda seg,va,n,total:va&4095)
+    segments=lambda va:[dict(va=va+32,filesize=8,initprot=prot)]
+    bindings={0x3020:dict(site=0x1020,kind=kind,target=0x1010,new_target=target)}
+    return audit.unchanged_blr_chain(code,len(code)-4,0x1000,target,incoming,literal,[('m',0x1000,32)],
+        0x2000,old,new,segments(0x1000),segments(0x3000),bindings,kit,emit_prelink)
+chain=(0x90000008,0x91008108,0xf9400108,0xaa1303e0,0xd63f0100)
+assert paired(chain) and paired((0x90000010,0x91004210,0xd63f0200))
+assert not paired(chain,ptr=0x1018)
+assert not paired(chain,changed=True) and not paired(chain,incoming={0x1004})
+assert not paired(chain,prot=3) and not paired(chain,kind="kernel")
+assert not paired(chain,literal=[(0x1010,0x1014)])
+assert not paired(chain[:-2]+(0xaa1303e8,0xd63f0100))
+assert not paired(chain[:-2]+(0x94000000,0xd63f0100))
+assert run((0x90000008,0x14000002,0xd65f03c0,0xd63f0100))['indirect_computed_fallthrough_target_verified']==1
+assert run((0x90000008,0xb4000063,0x14000002,0xd65f03c0,0xd63f0100))['indirect_computed_fallthrough_target_verified']==0
+print("PASS: dual-image BLR reconstruction, aliases, alternate entries and stale bindings")
+assert paired((0x90000008,0x9100a108,0xf90047e8,0xf85f8108,0xd63f0100))
+assert not paired((0x90000008,0x9100a108,0xf8008508,0xf85f8108,0xd63f0100))
+print('PASS: signed LDUR offset and store writeback rejection')
+
+
+for vector,expected in [(0x3dc00060,"closed"),(0x3dc00460,"pending")]:
+    result=run((0x90000003,0xb5000041,0x91000063,vector))
+    assert result["adrp_alternate_edge_"+expected]==1,result
+for branch,expected in [(0xd63f0100,"closed"),(0xd63f0260,"pending")]:
+    result=run((0x90000013,0xb5000041,0x91000273,branch,0xf9400260))
+    assert result["adrp_alternate_edge_"+expected]==1,result
+b=a.copy()
+b['split_callee_saved_crossings']=1
+b['indirect_unchanged_pair']=0
+assert not q(r,b,slots,4,1)['register_dataflow_qualified']
+b['indirect_unchanged_pair']=1
+assert q(r,b,slots,4,1)['register_dataflow_qualified']
+print("PASS: alternate vector width, BLR operand alias and ABI-dependent flow veto")
+
+half=bytes([0,0,1,0])
+assert compact_case(half,half,wide=True)['bounded_switch_sites']==1
+assert compact_case(half,half,wide=True,reorder=True)['bounded_switch_sites']==1
+assert compact_case(half,half,wide=True,invalid=True)['indirect_branches_pending']==1
+assert compact_case(half,half[:-1],wide=True)['indirect_branches_pending']==1
+assert compact_case(half,half,prot=3,wide=True)['indirect_branches_pending']==1
+assert compact_case(half,bytes([0,0,1,1]),wide=True)['indirect_branches_pending']==1
+print("PASS: unsigned halfword switches, hoisted page, X guard and high byte mismatch")
+def receiver(words,edges=()):
+ return audit.receiver_slot(struct.pack("<%dI"%len(words),*words),len(words)*4-4,0,edges,[])
+assert receiver((0xf9400008,0xf9401508,0xd63f0100))==40
+assert receiver((0xf9400008,0xf9401508,0x2a0103e0,0xd63f0100)) is None
+assert receiver((0xf9400268,0xf9401508,0xaa1303e0,0xa8c17bfd,0xd61f0100))==40
+assert receiver((0xf9400268,0xf9401508,0xaa1403e0,0xd63f0100)) is None
+assert receiver((0xf9400268,0xf9401508,0xaa1303e0,0xa8c17be0,0xd61f0100)) is None
+assert receiver((0xf9400008,0xf9401508,0xd63f0100),[8]) is None
+assert receiver((0xf9400008,0x94000001,0xf9401508,0xd63f0100)) is None
+assert receiver((0xf9400008,0xf9401508,0xf9400000,0xd63f0100)) is None
+for other,ok in [(0xf9401508,1),(0xf9401908,0),(0xaa0003e8,0)]:
+ counts=run((0xb4000083,0xf9400008,other,0x14000003,0xf9400008,0xf9401508,0xd63f0100))
+ assert counts["receiver_join_agreed"]==ok,counts
+assert not q(r,a,dict(slots,slot_receiver_unproven=1),4,1)['abi_qualified']
+print("PASS: receiver identity, W alias, restore, mixed slots and ABI veto")
+mix=run((0xb4000083,0xf9400008,0xf9401908,0x14000003,0xf9400008,0xf9401508,0xd63f0100))
+assert mix['receiver_join_mixed']==1 and mix['receiver_join_agreed']==0
+assert report['c21y_object_sites'][0]['incoming_receiver_slots']==[40,48]
+assert not q(r,a,dict(slots,slot_type_path_pending=1),4,1)['abi_qualified']
+prefix=(0xf9403be8,0xf9400108,0xf942c908)
+tail=(0xf9403be0,0xd63f0100)
+assert receiver(prefix+tail)==1424
+assert receiver(prefix+(0xb90073e1,)+tail) is None
+assert receiver(prefix+(0x910043ff,)+tail) is None
+assert receiver(prefix+tail,[12]) is None
+assert run((0x90000003,0xb5000041,0x91000063,0x885ffc69))['adrp_alternate_edge_closed']==1
+assert run((0x90000003,0xb5000041,0x91000063,0x885ffc49))['adrp_alternate_edge_pending']==1
+print('PASS: mixed X0 dispatch, reload, overwrite, SP adjustment and acquire load bounds')
+def tailpair(tail=True,rd=0xa8c17bfd,kind='component',prot=1,stale=False,symbol='foo',leaf=True,entry=()):
+ words=(0x90000008,0x91008108,0xf9400101,rd,0xd61f0020 if tail else 0xd63f0020)
+ text=struct.pack('<5I',*words)
+ oldptr=0x1030
+ newptr=0x3030 if kind=='component' else 0x3040
+ old=text.ljust(32,b'\0')+struct.pack('<Q',oldptr)
+ new=text.ljust(32,b'\0')+struct.pack('<Q',newptr+4*stale)
+ old=old.ljust(48,b'\0')+struct.pack('<I',0xd65f03c0)
+ new=new.ljust(newptr-0x3000,b'\0')+struct.pack('<I',0xd65f03c0 if leaf else 0xd503201f)
+ kit=SimpleNamespace(backed_offset=lambda seg,va,n,total:va&4095)
+ seg=lambda base,ptr:[dict(va=base+32,filesize=8,initprot=prot),dict(va=ptr,filesize=4,initprot=5)]
+ bd={0x3020:dict(site=0x1020,kind=kind,target=oldptr,new_target=newptr)}
+ exports=lambda:({oldptr:['foo']},{newptr:[symbol]})
+ return audit.unchanged_blr_chain(text,16,0x1000,None if tail else newptr,entry,[],[('m',oldptr,4)],0x2000,old,new,seg(0x1000,oldptr),seg(0x3000,newptr),bd,kit,emit_prelink,tail_exports=exports if tail else None,call_exports=None if tail else exports)
+assert tailpair()=='component' and tailpair(False) is True
+assert not tailpair(rd=0xa8c17be1) and not tailpair(entry={0x100c})
+assert not tailpair(prot=3) and not tailpair(stale=True)
+for tail in (False,True):
+ assert tailpair(tail,kind='kernel')=='identical_leaf'
+ assert tailpair(tail,kind='kernel',leaf=False)=='kernel'
+ assert not tailpair(tail,kind='kernel',symbol='bar')
+print('PASS: tail epilogue reload, BR and BLR leaf comparison, stale bytes, alias, and slot permissions')
