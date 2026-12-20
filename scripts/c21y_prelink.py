@@ -61,6 +61,49 @@ def verify_indirect_sites(records, expected):
     return len(seen)
 
 
+def verify_graph_sites(graphs, records, code, emit):
+    """Bind page and switch evidence to byte-identical executable segments."""
+    def locate(pc):
+        if type(pc) is not int or pc % 4:
+            raise ValueError("Unaligned or absent instruction")
+        matches = [(name, va, data) for name, va, data, literals in code
+                   if va <= pc <= va + len(data) - 4
+                   and not any(a < pc + 4 and pc < b for a, b in literals)]
+        if len(matches) != 1:
+            raise ValueError(f"Expected one code location at {pc:#x}")
+        name, va, data = matches[0]
+        return name, struct.unpack_from("<I", data, pc - va)[0]
+
+    for g in graphs:
+        pc = g["adrp"]
+        module, insn = locate(pc)
+        if (insn & 0x9f000000 != 0x90000000 or insn & 31 != g["register"]
+                or g["register"] == 31 or emit.pc_relative_target(insn, pc)[0] != g["page"]):
+            raise ValueError("Page graph does not match ADRP")
+        if len(set(g["uses"])) != len(g["uses"]):
+            raise ValueError("Duplicate page use")
+        for use in g["uses"]:
+            owner, w = locate(use)
+            if owner != module or not (w & 0xfffffc00 in (0x885ffc00, 0xc85ffc00)
+                    or w & 0xff800000 == 0x91000000
+                    or w & 0x3fc00000 in (0x39000000, 0x39400000, 0x3d000000, 0x3d400000)
+                    or w & 0xffc00000 in (0x3d800000, 0x3dc00000)):
+                raise ValueError("Invalid page consumer")
+        for edge in g["unresolved"]:
+            if edge["reason"] != "outside_code" and locate(edge["pc"]) != (module, edge["instruction"]):
+                raise ValueError("Stale blocked edge")
+    tables = 0
+    for record in records:
+        if record["evidence"] != "table":
+            continue
+        targets = record.get("targets", ())
+        if (record["op"] != "br" or not targets or len(set(targets)) != len(targets)
+                or any(locate(target)[0] != record["module"] for target in targets)):
+            raise ValueError("Missing, stale or invalid BR switch destination")
+        tables += 1
+    return len(graphs), tables
+
+
 def verify_code_and_storage(candidate, original, report, bindings, prelink, emit):
     source = prelink.macho(original)["segments"]
     image = prelink.macho(candidate)
@@ -71,6 +114,7 @@ def verify_code_and_storage(candidate, original, report, bindings, prelink, emit
     slide = report["slide"]
     count = 0
     transfers = {}
+    checked_code = []
     for name in report["components"]:
         address = entries[name]["_PrelinkExecutableLoadAddr"]
         at = prelink.backed_offset(source, address, 32, len(original))
@@ -85,6 +129,7 @@ def verify_code_and_storage(candidate, original, report, bindings, prelink, emit
                 raise ValueError(f"Executable bytes changed for {name}")
             ranges = [(r["va"], r["va"] + r["size"]) for r in report["known_inline_data"]
                       if r["module"] == name]
+            checked_code.append((name, va + slide, new, [(a + slide, b + slide) for a, b in ranges]))
             for offset in range(0, size - 3, 4):
                 pc = va + offset
                 if any(start <= pc < end for start, end in ranges):
@@ -102,6 +147,9 @@ def verify_code_and_storage(candidate, original, report, bindings, prelink, emit
                         raise ValueError(f"PC-relative target changed for {name} at {pc:#x}")
                     count += 1
     verified_sites = verify_indirect_sites(report["c21y_indirect_sites"], transfers)
+    pages, tables = verify_graph_sites(report["c21y_page_paths"], report["c21y_indirect_sites"],
+                                       checked_code, emit)
+    print(f"Verified ADRP graph locations: {pages}, BR switch destination sets: {tables}")
     print(f"Original and candidate indirect transfers matched: {verified_sites}")
     if not count or count != report["pc_relative_encodings_preserved"]:
         raise ValueError("PC-relative instruction coverage differs from the report")
@@ -657,6 +705,10 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                     continue
                 uses.add(pos)
                 continue
+            # LDRB Wt, [Xn|SP], #imm9 overwrites Xt. Never discard
+            # a page used as the base or accept overlapping writeback.
+            if w & 0xffe00c00 == 0x38400400 and rd == reg and rn != reg:
+                continue
             if w & 0xfffffc00 == 0x885ffc00 and rn != reg and rd == reg:
                 continue
             if (w & 0x7fc00000 == 0x29400000 or
@@ -689,6 +741,10 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                     or (w & 0x7fe0fc00 in (0x1ac00800, 0x1ac02000, 0x1ac02400) and reg not in (rd, rn, rm))
                     or (w & 0xffc00000 in (0xfd400000, 0x3dc00000) and rn != reg)
                     or (w & 0xffe00400 in (0x3c800400, 0x3cc00400) and rn != reg)
+                    # REV32 operates on vector lanes only, including Vn == Xn's index.
+                    # Vector USHR/SHL immediate with 4S lanes, immh=01xx.
+                    or (w & 0xffe0fc00 in (0x6f200400, 0x4f205400))
+                    or (w & 0xbfbffc00 == 0x2e200800)
                     or (w & 0xbffffc00 == 0x0f08a400)
                     or (w & 0xffe08400 == 0x6e000000)
                     or (w & 0xfffffc00 == 0x1e260000 and rd != reg)
@@ -814,6 +870,8 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
     def switch_preserves(w, reg):
         """Whitelist effects for a loop-carried table pointer or zero-extended index."""
         rd, rn = w & 31, (w >> 5) & 31
+        if w & 0x7f800000 == 0x52800000:
+            return rd != reg
         if conditional_branch(w) or w == 0xd503201f or w & 0x3fe00410 == 0x3a400000:
             return True
         if w & 0xfc000000 == 0x94000000 or w & 0xfffffc1f == 0xd63f0000:
@@ -874,24 +932,51 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
 
     def loop_switch(blob, address, end, sources, literals):
         cmp, guard, adr, load, add, br = struct.unpack_from("<6I", blob, end - 20)
+        # A materialized constant can replace Widx after the table read.
+        # It must not touch the branch destination or the table base.
+        late = add if add & 0xffe00000 == 0x52800000 else None
+        if late is not None:
+            cmp, guard, adr, load, add = struct.unpack_from("<5I", blob, end - 24)
         target, base, idx, tmp = (br >> 5) & 31, (load >> 5) & 31, (load >> 16) & 31, load & 31
+        if late is not None and (late & 31) != idx:
+            return None
+        first, checked = end - (24 if late is not None else 20), idx
+        # CMP Wn, #bound / B.HI / AND Xidx, Xn, #0xffffffff.
+        # The AND creates the exact unsigned index compared by CMP, even
+        # when the incoming Xn has nonzero high bits.
+        masked = guard & 0xfffffc1f == (0x92407c00 | idx)
+        if masked:
+            if late is not None:
+                return None
+            first = end - 24
+            checked = (guard >> 5) & 31
+            cmp, guard = struct.unpack_from("<II", blob, first)
+            if checked in (31, base) or cmp & 0x80000000:
+                return None
+        guard_pos = first + 4
         if (len({target, base, idx, tmp, 31}) != 5 or not 19 <= base <= 28
-                or guard & 0xff00001f != 0x54000008 or cmp & 0x7fc003ff != (0x7100001f | idx << 5)
-                or any(i in sources or address + i in incoming for i in range(end - 16, end+4, 4))
-                or any(lo < address + end + 4 and address + end - 20 < hi for lo, hi in literals)):
+                or guard & 0xff00001f != 0x54000008 or cmp & 0x7fc003ff != (0x7100001f | checked << 5)
+                or any(i in sources or address + i in incoming for i in range(guard_pos, end+4, 4))
+                or any(lo < address + end + 4 and address + first < hi for lo, hi in literals)):
             return None
         compact = load & 0xffe0ffe0 == 0x38606800 | base << 5
+        origin = end + 4 if compact else end - 12
+        if late is not None:
+            if not compact or adr & 0x9f00001f != (0x10000000 | target):
+                return None
+            origin = emit.pc_relative_target(adr, address + end - 16)[0] - address
+            if origin % 4 or not 0 <= origin < len(blob):
+                return None
         if (not compact and load & 0xffe0ffe0 != 0xb8a07800 | base << 5
-                or adr != ((0x10000080 if compact else 0x10000000) | target)
+                or (late is None and adr != ((0x10000080 if compact else 0x10000000) | target))
                 or add != ((0x8b000800 if compact else 0x8b000000) | tmp << 16 | target << 5 | target)):
             return None
-        first = end - 20
-        if not cmp & 0x80000000:
+        if not masked and not cmp & 0x80000000:
             for pos in range(first - 4, max(-1, first - 68), -4):
                 if pos+4 in sources or address+pos+4 in incoming or any(lo <= address+pos < hi for lo,hi in literals):
                     return None
                 w, = struct.unpack_from("<I", blob, pos)
-                if w & 0xffc0001f in (0x39400000 | idx, 0x79400000 | idx, 0xb9400000 | idx):
+                if w & 0xffc0001f in (0x39400000 | idx, 0x79400000 | idx, 0xb9400000 | idx, 0x51000000 | idx):
                     first = pos
                     break
                 if not switch_preserves(w, idx):
@@ -916,10 +1001,10 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
         if copies[0] != copies[1] or len(copies[0]) != size:
             return None
         if compact:
-            targets = {end + 4 + 4*i for i in copies[0]}
+            targets = {origin + 4*i for i in copies[0]}
         else:
             targets = {end - 12 + i for i in struct.unpack(f"<{n}i", copies[0])}
-        default = emit.pc_relative_target(guard, address+end-16)[0] - address
+        default = emit.pc_relative_target(guard, address+guard_pos)[0] - address
         if not roots.issubset(targets) or not all(0 <= t <= len(blob)-4 and t % 4 == 0
                 and not first < t <= end and not table <= address+t < table+size
                 and not any(lo <= address+t < hi for lo,hi in literals) for t in targets | {default}):
@@ -1945,13 +2030,52 @@ def qualify_prelink(report, audit, slots, verified_encodings, static_fixups):
         raise ValueError("Incomplete BLR receiver accounting")
     pairs = audit["indirect_unchanged_pair"]
     records = report.get("c21y_indirect_sites", ())
+    call_pcs = {s["pc"] for s in records if s["op"] == "blr"}
+    seen_receivers = set()
+    receiver_counts = Counter()
+    for receiver in report.get("c21y_object_sites", ()):
+        pc = receiver.get("call")
+        if pc not in call_pcs or pc in seen_receivers:
+            raise ValueError("Duplicate or orphan receiver")
+        seen_receivers.add(pc)
+        ok = receiver.get("receiver_x0_verified")
+        if type(ok) is not bool:
+            raise ValueError("Missing receiver proof status")
+        receiver_counts["blr_receiver_slot" if ok else "blr_receiver_unproven"] += 1
+        incoming_slots = receiver.get("incoming_receiver_slots", ())
+        if incoming_slots:
+            if (not ok or receiver.get("slot_offset") not in incoming_slots
+                    or len(set(incoming_slots)) != len(incoming_slots)):
+                raise ValueError("Inconsistent receiver slot evidence")
+            receiver_counts["receiver_join_mixed" if len(incoming_slots) > 1
+                            else "receiver_join_agreed"] += 1
+        if receiver.get("receiver_path_dependent", False) != (len(incoming_slots) > 1):
+            raise ValueError("Inconsistent receiver path dependence")
+    if any(receiver_counts[key] != audit[key] for key in (
+            "blr_receiver_slot", "blr_receiver_unproven", "receiver_join_mixed", "receiver_join_agreed")):
+        raise ValueError("Receiver evidence differs from audit")
     classified = Counter((s["op"], s["evidence"]) for s in records)
+    expected = Counter({
+        ("br", "unknown"): audit["indirect_branches_pending"],
+        ("br", "kernel"): audit["br_stub_kernel"],
+        ("br", "table"): audit["bounded_switch_sites"],
+        ("br", "component"): audit["br_stub_component"],
+        ("br", "identical_leaf"): audit["br_stub_identical_leaf"],
+        ("blr", "unknown"): calls - tracked,
+        ("blr", "kernel"): audit["blr_kernel_abi_pending"],
+        ("blr", "identical_leaf"): audit["blr_identical_leaf"],
+        ("blr", "component"): pairs - audit["blr_identical_leaf"],
+        ("blr", "fallthrough"): tracked - pairs - audit["blr_kernel_abi_pending"],
+    })
     if (len(records) != calls + audit["br_total"]
-            or classified["br", "unknown"] != audit["indirect_branches_pending"]
-            or classified["br", "kernel"] != audit["br_stub_kernel"]
-            or classified["br", "table"] != audit["bounded_switch_sites"]
-            or classified["blr", "unknown"] != calls - tracked
-            or classified["blr", "component"] + classified["blr", "identical_leaf"] != pairs):
+            or any(n < 0 for n in expected.values())
+            or classified != +expected
+            or any(s["op"] == "blr" and (
+                (s["evidence"] == "unknown" and s.get("candidate_target") is not None)
+                or (s["evidence"] != "unknown" and (
+                    type(s.get("candidate_target")) is not int
+                    or not 0 < s["candidate_target"] < 1 << 64
+                    or s["candidate_target"] % 4))) for s in records)):
         raise ValueError("Indirect target evidence disagrees with qualification totals")
     if not 0 <= pairs <= tracked <= calls:
         raise ValueError("Inconsistent indirect ABI evidence")
@@ -1960,7 +2084,9 @@ def qualify_prelink(report, audit, slots, verified_encodings, static_fixups):
     abi = (pairs == tracked == calls and not unresolved_slots
            and audit["direct_call_outside_known_code"] == audit["indirect_branches_pending"] == 0
            and audit["br_stub_kernel"] == 0  # Matching exports alone do not prove kernel ABI.
-           and slots.get("matching_slot_symbol", 0) == slots.get("nominal_type", 0) > 0
+           and audit["blr_receiver_unproven"] == audit["receiver_join_mixed"] == 0
+           and slots.get("matching_slot_with_receiver", 0) == slots.get("matching_slot_symbol", 0)
+           == slots.get("nominal_type", 0) > 0
            and slots.get("safe_metacast", 0) > 0)
     call_crossings = audit["adrp_callee_saved_crossings"] + audit["split_callee_saved_crossings"]
     if call_crossings and not abi:

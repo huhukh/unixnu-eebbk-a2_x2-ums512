@@ -133,13 +133,13 @@ from collections import Counter
 def q(r,a,slots,verified,count):
     r=dict(r)
     r.setdefault('c21y_indirect_sites',[
-        dict(op="blr",evidence="component" if a['indirect_unchanged_pair'] else "fallthrough")
+        dict(pc=0x2000,op="blr",candidate_target=0x1000,evidence="component" if a['indirect_unchanged_pair'] else "fallthrough")
     ]+[dict(op="br",evidence=k) for k in ("unknown","kernel")
        if a["indirect_branches_pending" if k=="unknown" else "br_stub_kernel"]])
     return audit.qualify_prelink(r,a,slots,verified,count)
 r=dict(candidate_sha256="fixture",pc_relative_encodings_preserved=4,bindings=[1],loadable=False,abi_qualified=False,instruction_relocation_complete=False)
 a=Counter(adrp_total=1,adjacent_adrp_add_mapped=1,direct_calls=1,direct_call_into_selected_code=1,indirect_call_requires_target_analysis=1,indirect_computed_fallthrough_target_verified=1,indirect_unchanged_pair=1)
-slots=dict(matching_slot_symbol=1,nominal_type=1,safe_metacast=1)
+slots=dict(matching_slot_with_receiver=1,matching_slot_symbol=1,nominal_type=1,safe_metacast=1)
 assert q(r,a,slots,4,1)['loadable']
 r.update(loadable=True,abi_qualified=True,instruction_relocation_complete=True)
 for k in ['adrp_alternate_edge_pending','indirect_branches_pending','indirect_unchanged_pair']:
@@ -379,6 +379,18 @@ for pairs,name in [([(0,0),(4,0)],"foo"), ([(0,0),(0,4)],"foo"), ([(0,16)],"foo"
     else: raise AssertionError((pairs,name))
 print("PASS: full LDP span, lane identity, kernel exports, alias collisions, and code/data binding")
 
+for rev in (0x6e600863, 0x2e200863, 0x6e6008a5,0x6f2c04c7,0x4f2c54c6):
+    branch=run((0x90000003,0xb5000041,0xf9400064,rev,0xf9400064))
+    graph,=report["c21y_page_paths"]
+    assert graph["uses"]==[0x1008,0x1010] and not graph["unresolved"]
+branch=run((0x90000003,0xb5000041,0xf9400064,0x38401563,0xd61f0060))
+graph,=report["c21y_page_paths"]
+assert graph["uses"]==[0x1008] and not graph["unresolved"]
+for bad in (0x38401463,0x38401464,0x38001563,0x6ea00863,0x6f2c84c7,0xa9055fe3,0xd61f0060):
+    branch=run((0x90000003,0xb5000041,0xf9400064,bad,0xf9400064))
+    graph,=report["c21y_page_paths"]
+    assert graph["unresolved"] and branch["page_graph_blocked_sites"]==1
+print("PASS: SIMD REV32/USHR/SHL preserve page GPR, reserved size, spill and BR stay blocked")
 # One successor blocks before the other supplies a valid page consumer.
 branch=run((0x90000003,0xb5000061,0xd61f0100,0xd503201f,0xd503201f,0xf9400064))
 graph,=report["c21y_page_paths"]
@@ -410,6 +422,30 @@ def loop_case(middle=0xd503201f,back=0x17fffff9,stock=b'\x00\x01',entry=0xb00000
         backed_offset=lambda segments,va,size,length:len(raw) if va==0x2000 else (va if va<32 else 0),
         unserialize_xml=lambda data:{"_PrelinkInfoDictionary":[entry_record]})
     return audit.audit_call_boundaries(data,bytes(len(raw))+stock,report,mock,emit_prelink)
+def late_case(late=0x528000a8,adr=0x100000a9,sub=0x51008908,back=0x17fffff8,stock=b'\x00\x01',entry=0xb0000013):
+    # x19 is established before the loop and preserved on the back edge.
+    ops=(entry,0x91000273,sub,0x7100051f,0x540000e8,adr,
+         0x38686a6a,0x8b0a0929,late,0xd61f0120,back,0xd65f03c0)
+    raw=struct.pack("<12I",*ops)
+    data=raw+b'\x00\x01'
+    code[0].update(filesize=len(raw),size=len(raw))
+    table=dict(name="__DATA_CONST",va=0x2000,filesize=2,size=2,initprot=1)
+    mock=SimpleNamespace(macho=lambda image,at=0:{"segments":code+[table] if at or image is data else source+[table]},
+        backed_offset=lambda segments,va,size,length:len(raw) if va==0x2000 else (va if va<32 else 0),
+        unserialize_xml=lambda data:{"_PrelinkInfoDictionary":[entry_record]})
+    return audit.audit_call_boundaries(data,bytes(len(raw))+stock,report,mock,emit_prelink)
+def masked_case(mask=0x92407ee8,cmp=0x710006ff,back=0x17fffff9,stock=b'\x00\x01',entry=0xb0000013):
+    # x19 is established before the loop and preserved on the back edge.
+    ops=(entry,0x91000273,cmp,0x540000e8,mask,0x10000089,
+         0x38686a6a,0x8b0a0929,0xd61f0120,back,0xd65f03c0)
+    raw=struct.pack("<11I",*ops)
+    data=raw+b'\x00\x01'
+    code[0].update(filesize=len(raw),size=len(raw))
+    table=dict(name="__DATA_CONST",va=0x2000,filesize=2,size=2,initprot=1)
+    mock=SimpleNamespace(macho=lambda image,at=0:{"segments":code+[table] if at or image is data else source+[table]},
+        backed_offset=lambda segments,va,size,length:len(raw) if va==0x2000 else (va if va<32 else 0),
+        unserialize_xml=lambda data:{"_PrelinkInfoDictionary":[entry_record]})
+    return audit.audit_call_boundaries(data,bytes(len(raw))+stock,report,mock,emit_prelink)
 entry_record=entry
 assert loop_case()["loop_switches"]==1
 assert loop_case(middle=0xaa0003f3)["indirect_branches_pending"]==1
@@ -430,7 +466,70 @@ for invalid in [sites[:1],sites[:1]*2,[sites[0],dict(sites[1],reg=1)],[sites[0],
     try: audit.verify_indirect_sites(invalid,expected)
     except ValueError: pass
     else: raise AssertionError("stale transfer passed")
-try: q(dict(r,c21y_indirect_sites=[dict(op="blr",evidence="fallthrough")]),a,slots,4,1)
+try: q(dict(r,c21y_indirect_sites=[dict(pc=0x2000,op="blr",evidence="fallthrough")]),a,slots,4,1)
 except ValueError: pass
 else: raise AssertionError("stale ABI classification passed")
 print("PASS: complete paired transfer inventory and per-site evidence veto")
+
+
+assert not q(r,a,dict(slots,matching_slot_with_receiver=0),4,1)["abi_qualified"]
+b=a.copy()
+b.update(blr_receiver_unproven=1)
+assert not q(dict(r,c21y_object_sites=[dict(call=0x2000,receiver_x0_verified=False)]),b,slots,4,1)["loadable"]
+good=dict(pc=0x2000,op="blr",evidence="component",candidate_target=0x1000)
+for record in [dict(good,evidence="identical_leaf"),dict(good,evidence="kernel"),
+               *(dict(good,candidate_target=v) for v in (None,0,-4,0x1001,1<<64))]:
+    try: q(dict(r,c21y_indirect_sites=[record]),a,slots,4,1)
+    except ValueError: pass
+    else: raise AssertionError(record)
+b=a.copy()
+b.update(br_total=1,br_stub_component=1)
+for kind in ("unexpected","identical_leaf"):
+    try: q(dict(r,c21y_indirect_sites=[good,dict(op="br",evidence=kind)]),b,slots,4,1)
+    except ValueError: pass
+    else: raise AssertionError(kind)
+print("PASS: exact BR/BLR classification, target alignment and receiver veto")
+
+receiver=dict(call=0x2000,slot_offset=8,receiver_x0_verified=True,incoming_receiver_slots=[8])
+b=a.copy()
+b.update(blr_receiver_slot=1,receiver_join_agreed=1)
+assert q(dict(r,c21y_object_sites=[receiver]),b,slots,4,1)["abi_qualified"]
+for bad in (dict(receiver,call=0x2100),dict(receiver,receiver_x0_verified=False),
+            dict(receiver,slot_offset=0),dict(receiver,incoming_receiver_slots=[8,16]),
+            dict(receiver,receiver_path_dependent=True)):
+    try: q(dict(r,c21y_object_sites=[bad]),b,slots,4,1)
+    except ValueError: pass
+    else: raise AssertionError(bad)
+b["receiver_join_agreed"],b["receiver_join_mixed"]=0,1
+mixed=dict(receiver,incoming_receiver_slots=[8,16],receiver_path_dependent=True)
+assert not q(dict(r,c21y_object_sites=[mixed]),b,slots,4,1)["abi_qualified"]
+print("PASS: BLR receiver identity, incoming slots, mixed paths and stale receiver evidence")
+
+assert masked_case()["loop_switches"]==1
+for args in [dict(mask=0x92407ec8),dict(mask=0x924078e8),dict(cmp=0xf10006ff),
+             dict(back=0x17fffffc),dict(stock=b'\x00\x00'),dict(entry=0xd503201f)]:
+    assert masked_case(**args)["indirect_branches_pending"]==1,args
+print("PASS: guarded W index, precise 32-bit mask, bypass, table mismatch and missing base")
+
+assert late_case()["loop_switches"]==1
+for args in [dict(late=0x528000a9),dict(late=0x528000b3),dict(sub=0xd1008908),
+             dict(adr=0x10000089),dict(back=0x17fffffc),dict(stock=b'\x00\x00')]:
+    assert late_case(**args)["indirect_branches_pending"]==1,args
+print("PASS: delayed W index overwrite, ADR target range, base clobber and bypass")
+
+raw=struct.pack("<4I",0x90000003,0xf9400064,0xd61f0100,0xd503201f)
+checked=[("test",0x1000,raw,[(0x100c,0x1010)])]
+g=dict(adrp=0x1000,register=3,page=0x1000,uses=[0x1004],
+       unresolved=[dict(pc=0x1008,reason="unproven_branch",instruction=0xd61f0100)])
+table_record=dict(op="br",module="test",evidence="table",targets=[0x1000,0x1004])
+assert audit.verify_graph_sites([g],[table_record],checked,emit_prelink)==(1,1)
+for bad in (dict(g,page=0x2000),dict(g,register=2),dict(g,uses=[0x1008]),dict(g,uses=[0x1004]*2),
+            dict(g,uses=[0x100c]),dict(g,unresolved=[dict(g["unresolved"][0],instruction=0)])):
+    try: audit.verify_graph_sites([bad],[],checked,emit_prelink)
+    except ValueError: pass
+    else: raise AssertionError(bad)
+for targets in ([],[0x1000]*2,[0x1002],[0x100c],[0x1010]):
+    try: audit.verify_graph_sites([],[dict(table_record,targets=targets)],checked,emit_prelink)
+    except ValueError: pass
+    else: raise AssertionError(targets)
+print("PASS: ADRP opcode, register, page, consumer, rejected edge and switch code boundaries")

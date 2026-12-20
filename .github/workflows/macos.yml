@@ -256,8 +256,47 @@ jobs:
           REF=2a265afdbd95d45e4a90664157e793c3bfee3755
           BASE="https://raw.githubusercontent.com/Asultop/UniXNU-NX769J/$REF"
           mkdir -p "$WORK/tree/scripts"
-          curl -fsSL "$BASE/scripts/emit-prelink-nx769j.py" -o "$WORK/tree/scripts/emit-prelink-20f66.py"
-          curl -fsSL "$BASE/os-profiles/ios-16.5-20F66/profile.toml" -o "$RUNNER_TEMP/20f66-reference.toml"
+          python3 - "$BASE" "$WORK" "$RUNNER_TEMP" <<'PY'
+          import hashlib, http.client, sys, time, urllib.error, urllib.request
+          from pathlib import Path
+
+          def fetch_verified(url, output, expected):
+              prefix = "https://raw.githubusercontent.com/Asultop/UniXNU-NX769J/"
+              mirror = None
+              if url.startswith(prefix):
+                  ref, path = url[len(prefix):].split("/", 1)
+                  mirror = urllib.request.Request(
+                      f"https://api.github.com/repos/Asultop/UniXNU-NX769J/contents/{path}?ref={ref}",
+                      headers={"Accept": "application/vnd.github.raw+json"})
+              for attempt in range(4):
+                  try:
+                      request = mirror if mirror and attempt % 2 else url
+                      with urllib.request.urlopen(request, timeout=30) as response:
+                          body = response.read(1024 * 1024)
+                      if hashlib.sha256(body).hexdigest() != expected:
+                          raise ValueError(f"SHA256 mismatch for {url}")
+                      break
+                  except (OSError, http.client.HTTPException) as exc:
+                      if isinstance(exc, urllib.error.HTTPError) and exc.code not in (408, 429, 500, 502, 503, 504):
+                          if request is not mirror:
+                              raise
+                      if attempt == 3:
+                          raise
+                      time.sleep(2 ** attempt)
+              dest = Path(output)
+              part = dest.with_name(dest.name + ".part")
+              part.write_bytes(body)
+              part.replace(dest)
+
+          if __name__ == "__main__":
+              base, work, tmp = sys.argv[1:]
+              fetch_verified(base + "/scripts/emit-prelink-nx769j.py",
+                             Path(work) / "tree/scripts/emit-prelink-20f66.py",
+                             "554dbc92b13f7d042fbb3d0a1845cc93270917e3ca249d2df1abf414eac511c7")
+              fetch_verified(base + "/os-profiles/ios-16.5-20F66/profile.toml",
+                             Path(tmp) / "20f66-reference.toml",
+                             "6461621f22f56d0d95d76b3e3d04e8196784726f81bff04d966f061af3c3fb7e")
+          PY
           python3 - "$GITHUB_WORKSPACE/device/board.toml" "$RUNNER_TEMP/20f66-reference.toml" <<'PY'
           import json, sys, tomllib
           from pathlib import Path
