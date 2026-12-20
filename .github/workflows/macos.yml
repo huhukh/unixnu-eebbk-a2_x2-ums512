@@ -444,12 +444,26 @@ jobs:
                               continue
                           load_index = index - 4
                           ldr = None
+                          address_target = None
                           for _ in range(16):
                               if load_index < 0 or any(
                                       start <= address + load_index < end for start, end in literals):
                                   break
                               instruction, = struct.unpack_from("<I", blob, load_index)
                               output_register = instruction & 31
+                              if output_register == target_register and instruction & 0x9f000000 == 0x10000000:
+                                  address_target, _ = emit.pc_relative_target(instruction, address + load_index + slide)
+                                  break
+                              if (output_register == target_register and instruction & 0xff800000 == 0x91000000
+                                      and load_index >= 4 and not any(
+                                          start <= address + load_index - 4 < end for start, end in literals)):
+                                  page_word, = struct.unpack_from("<I", blob, load_index - 4)
+                                  if (page_word & 0x9f000000 == 0x90000000 and page_word & 31 != 31
+                                          and page_word & 31 == (instruction >> 5) & 31):
+                                      page, _ = emit.pc_relative_target(page_word, address + load_index + slide - 4)
+                                      shift = 12 if instruction & (1 << 22) else 0
+                                      address_target = page + (((instruction >> 10) & 4095) << shift)
+                                  break
                               if (output_register == target_register
                                       and (instruction & 0xffc00000 == 0xf9400000
                                            or instruction & 0xff000000 == 0x58000000)):
@@ -468,6 +482,10 @@ jobs:
                                            or instruction & 0x7f800000 == 0x11000000)):
                                   break
                               load_index -= 4
+                          if address_target is not None:
+                              require_executable(pc + slide, address_target)
+                              counts["indirect_computed_fallthrough_target_verified"] += 1
+                              continue
                           if ldr is None:
                               continue
                           load_pc = address + load_index + slide
@@ -514,11 +532,19 @@ jobs:
                               continue
                           destination_register = word & 31
                           use_index = index + 4
+                          followed_branch = False
                           for _ in range(3):
                               if use_index + 4 > size or any(
                                       start <= address + use_index < end for start, end in literals):
                                   break
                               next_word, = struct.unpack_from("<I", blob, use_index)
+                              if next_word & 0xfc000000 == 0x14000000 and not followed_branch:
+                                  branch_target, _ = emit.pc_relative_target(next_word, address + use_index)
+                                  branch_index = branch_target - address
+                                  if use_index < branch_index <= size - 4:
+                                      use_index = branch_index
+                                      followed_branch = True
+                                      continue
                               writes_other_register = (
                                   next_word & 0x7f800000 in (0x12800000, 0x52800000, 0x72800000)
                                   and next_word & 31 != destination_register
@@ -551,7 +577,10 @@ jobs:
                               counts["adrp_requires_dataflow"] += 1
                               continue
                           add, = struct.unpack_from("<I", blob, use_index)
-                          scope = "adjacent" if use_index == index + 4 else "fallthrough"
+                          if followed_branch:
+                              scope = "local_branch"
+                          else:
+                              scope = "adjacent" if use_index == index + 4 else "fallthrough"
                           if destination_register == 31 or (add >> 5) & 31 != destination_register:
                               counts["adrp_requires_dataflow"] += 1
                               continue
