@@ -339,3 +339,36 @@ for tail in (False,True):
  assert tailpair(tail,kind='kernel',leaf=False)=='kernel'
  assert not tailpair(tail,kind='kernel',symbol='bar')
 print('PASS: tail epilogue reload, BR and BLR leaf comparison, stale bytes, alias, and slot permissions')
+
+def pair_load(second=False, width=16, corrupt=False):
+    op = 0xa9400508 if second else 0xa9402101
+    # Use offset +32 for the pair by encoding imm7=4.
+    raw=struct.pack("<3I",0x90000008,op | (4<<15),0xd63f0020)
+    def make(ptr):
+        return raw.ljust(32,b'\0')+struct.pack("<QQ",*((0,ptr) if second else (ptr,0)))
+    seg=lambda base:[dict(va=base+32,filesize=width,initprot=1)]
+    slot=40 if second else 32
+    entries={0x3000+slot:dict(site=0x1000+slot,kind="component",target=0x1000,new_target=0x3000)}
+    kit=SimpleNamespace(backed_offset=lambda seg,va,n,total:va&4095)
+    return audit.unchanged_blr_chain(raw,8,0x1000,0x3000,[],[],[('m',0x1000,12)],0x2000,
+        make(0x1000),make(0x3004 if corrupt else 0x3000),seg(0x1000),seg(0x3000),entries,kit,emit_prelink)
+for second in (False,True):
+    assert pair_load(second)
+    assert not pair_load(second,width=8)
+    assert not pair_load(second,corrupt=True)
+
+def identity(pairs, name="foo"):
+    data=struct.pack("<II",0xd65f03c0,0xd65f03c0)
+    symbols={0:["foo"],4:["foo"],16:["data"]}
+    kit=SimpleNamespace(macho=lambda d:dict(segments=[dict(va=0,size=8,filesize=8,initprot=5)]),
+        exports=lambda d,img:symbols if d is data else {0:[name],4:[name],16:["data"]},
+        backed_offset=lambda seg,va,n,total:va)
+    return audit.kernel_code_edges(data,bytearray(data),
+        [dict(kind="kernel",target=x,new_target=y) for x,y in pairs],kit)
+assert identity([(0,4),(0,4),(16,16)])["identical_register_leaf_sites"]==2
+for pairs,name in [([(0,0),(4,0)],"foo"), ([(0,0),(0,4)],"foo"), ([(0,16)],"foo"),
+                   ([(0,0)],"bar"), ([(1,0)],"foo"), ([(16,16)],"foo")]:
+    try: identity(pairs,name)
+    except ValueError: pass
+    else: raise AssertionError((pairs,name))
+print("PASS: full LDP span, lane identity, kernel exports, alias collisions, and code/data binding")

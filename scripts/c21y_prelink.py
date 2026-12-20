@@ -141,6 +141,50 @@ def same_register_leaf(original, candidate, source, destination, old, new, preli
     return False
 
 
+def kernel_code_edges(original, candidate, bindings, prelink):
+    """Check function pointer identity in the emitted Mach-O, independently of the native plan."""
+    stock, built = prelink.macho(original), prelink.macho(candidate)
+    old_names, new_names = prelink.exports(original, stock), prelink.exports(candidate, built)
+    source, destination = stock["segments"], built["segments"]
+    forward, reverse, leaves = {}, {}, set()
+    stats = Counter()
+
+    def code(segments, va):
+        for seg in segments:
+            if seg["initprot"] & 4 and seg["va"] <= va < seg["va"] + seg["size"]:
+                if va % 4 or va + 4 > seg["va"] + seg["filesize"]:
+                    raise ValueError(f"Invalid kernel code address {va:#x}")
+                return True
+        return False
+
+    for binding in bindings:
+        if binding["kind"] != "kernel":
+            continue
+        old, new = binding["target"], binding["new_target"]
+        if old not in forward or forward[old] != new:
+            was_code, is_code = code(source, old), code(destination, new)
+            if was_code != is_code:
+                raise ValueError(f"Kernel code/data binding changed at {old:#x}")
+            if not was_code:
+                stats["data_sites"] += 1
+                continue
+            matches = set(old_names.get(old, ())).intersection(new_names.get(new, ()))
+            if not matches:
+                raise ValueError(f"No matching emitted kernel export for {old:#x}")
+            if forward.setdefault(old, new) != new or reverse.setdefault(new, old) != old:
+                raise ValueError(f"Kernel code binding split or merged at {old:#x}")
+            if same_register_leaf(original, candidate, source, destination, old, new, prelink):
+                leaves.add(old)
+        stats["code_sites"] += 1
+        if old in leaves:
+            stats["identical_register_leaf_sites"] += 1
+    if not forward:
+        raise ValueError("No kernel function bindings in C21Y image")
+    stats["distinct_code_pairs"] = len(forward)
+    stats["identical_register_leaf_pairs"] = len(leaves)
+    return dict(stats)
+
+
 def verify_br_stub(blob, index, pc, slide, incoming, literals, candidate, original,
                    destination, source, bindings, ranges, prelink, exports):
     """Prove a fixed ARM64 X16 stub destination, separately from its ABI."""
@@ -219,7 +263,11 @@ def unchanged_blr_chain(blob, index, address, target, incoming, literals, ranges
                     return False
                 for data, segments, va, ptr in ((original, source, old, b["target"]),
                                                  (candidate, destination, new, b["new_target"])):
-                    if not any(seg["initprot"] == 1 and seg["va"] <= va <= seg["va"] + seg["filesize"] - 8
+                    # A paired read must fit in its entirety, even if only one
+                    # lane supplies the destination. Never trust a partial pair.
+                    begin = va - 8 if load == "second" else va
+                    width = 16 if load in ("first", "second") else 8
+                    if not any(seg["initprot"] == 1 and seg["va"] <= begin <= seg["va"] + seg["filesize"] - width
                                for seg in segments):
                         return False
                     offset = prelink.backed_offset(segments, va, 8, len(data))
@@ -266,10 +314,28 @@ def unchanged_blr_chain(blob, index, address, target, incoming, literals, ranges
             if rd == reg:
                 steps.append((True, ((((insn >> 12) & 511) ^ 256) - 256)))
                 reg = rn
-        elif rn == 31 and insn & 0xffc00000 in (0xa9400000, 0xa8c00000):
+        elif insn & 0xffc00000 == 0xa9400000:
+            second = (insn >> 10) & 31
+            if second == rd:
+                return False
+            if reg in (rd, second):
+                disp = ((((insn >> 15) & 127) ^ 64) - 64) * 8
+                steps.append(("first", disp) if reg == rd else ("second", disp + 8))
+                reg = rn
+        elif rn == 31 and insn & 0xffc00000 == 0xa8c00000:
             second = (insn >> 10) & 31
             if second == rd or reg in (rd, second):
                 return False
+        elif insn & 0xff000010 == 0x54000000 or insn & 0x7e000000 in (0x34000000, 0x36000000):
+            # Only the sequential arm can reach this call through this block.
+            # A re-entry into the suffix is rejected by the incoming-edge check.
+            continue
+        elif (insn & 0x3fe00c00 == 0x38000000 or (rd != reg and (
+                insn & 0xffc00000 in (0xb9400000, 0x79400000, 0x39400000)
+                or insn & 0x3fe00c00 == 0x38400000
+                or insn & 0x3fe00800 == 0x1a800000
+                or insn & 0x1f000000 in (0x0a000000, 0x0b000000, 0x11000000)))):
+            continue
         elif insn & 0x3fc00000 == 0x39000000 or insn & 0x7fc00000 == 0x29000000:
             # Integer stores with no write-back cannot modify a GPR or a
             # pointer slot already required to be mapped read-only.
@@ -1722,6 +1788,10 @@ def main():
         report, spec["roots"], native_prelink,
     )
     print(f"Static pointer fixups verified: {sum(counts.values())} ({dict(counts)})")
+    linkage = kernel_code_edges(original, candidate, report["bindings"], native_prelink)
+    if linkage["code_sites"] + linkage.get("data_sites", 0) != counts["kernel"]:
+        raise ValueError("Kernel code/data coverage differs from the binding plan")
+    print(f"Kernel binding identity: {linkage}", flush=True)
     ctors = constructor_slots(candidate, original, report, native_prelink)
     audit = audit_call_boundaries(candidate, original, report, native_prelink, emit_prelink, ctors)
     print(f"Call and register audit: {dict(audit)}", flush=True)
@@ -1731,6 +1801,7 @@ def main():
     print(f"Nominal object dispatch: {slots}", flush=True)
     qualification = qualify_prelink(report, audit, slots, verified, sum(counts.values()))
     qualification["nominal_dispatch"] = slots
+    qualification["kernel_binding_identity"] = linkage
     report["register_dataflow_qualified"] = qualification["register_dataflow_qualified"]
     report["c21y_validation"] = qualification
     for key in ("instruction_relocation_complete", "abi_qualified", "loadable"):
