@@ -636,40 +636,94 @@ jobs:
                   return (word & 0xff000010 == 0x54000000
                           or word & 0x7e000000 in (0x34000000, 0x36000000))
 
-              def alternate_paths_end(blob, address, literals, edges, reg, consumer):
-                  """Every taken arm must reach the same first use or kill the page first."""
-                  done, active = set(), set()
-                  def walk(pos):
-                      if pos in done or pos == consumer:
-                          return True
-                      if (pos in active or len(active) + len(done) >= 128 or pos % 4 or pos < 0
-                              or pos + 4 > len(blob) or any(lo <= address + pos < hi for lo, hi in literals)):
-                          return False
-                      active.add(pos)
+              def check_page_paths(blob, address, literals, edges, reg, page, switches):
+                  """Follow ARM64 successors until the first page use or an independent definition."""
+                  todo, seen, uses = list(edges), set(), set()
+                  if not todo or reg == 31:
+                      return False, uses
+                  while todo:
+                      pos = todo.pop()
+                      if pos in seen:
+                          continue
+                      if (len(seen) >= 1024 or pos % 4 or pos < 0 or pos + 4 > len(blob)
+                              or any(lo <= address + pos < hi for lo, hi in literals)):
+                          return False, uses
+                      seen.add(pos)
                       w, = struct.unpack_from("<I", blob, pos)
                       rd, rn, rm = w & 31, (w >> 5) & 31, (w >> 16) & 31
-                      if w == 0xd65f03c0:
-                          ok = reg not in (0, 1, 30)
-                      elif conditional_branch(w):
+                      if w == 0xd65f03c0 and reg not in (0, 1, 30):
+                          continue
+                      if conditional_branch(w):
                           if w & 0x7e000000 in (0x34000000, 0x36000000) and rd == reg:
-                              return False
-                          ok = walk(emit.pc_relative_target(w, address + pos)[0] - address) and walk(pos + 4)
-                      elif w & 0xfc000000 == 0x14000000:
-                          ok = walk(emit.pc_relative_target(w, address + pos)[0] - address)
-                      elif (w & 0x1f000000 == 0x10000000 or w & 0x7f800000 in (0x12800000, 0x52800000)
-                            or (w & 0xffc00000 in (0xf9400000, 0xb9400000, 0x39400000, 0x79400000) and rn != reg)
-                            or (w & 0x1f800000 in (0x11000000, 0x12000000) and rn != reg)
-                            or (w & 0x1f000000 in (0x0a000000, 0x0b000000) and reg not in (rn, rm))):
-                          ok = rd == reg or walk(pos + 4)
-                      elif w == 0xd503201f or independent_memory(w, reg):
-                          ok = walk(pos + 4)
-                      else:
-                          return False
-                      active.remove(pos)
-                      if ok:
-                          done.add(pos)
-                      return ok
-                  return bool(edges) and all(walk(pos) for pos in sorted(edges))
+                              return False, uses
+                          todo.extend((emit.pc_relative_target(w, address + pos)[0] - address, pos + 4))
+                          continue
+                      if w & 0xfc000000 == 0x14000000:
+                          edge = emit.pc_relative_target(w, address + pos)[0] - address
+                          if edge == pos:
+                              return False, uses
+                          todo.append(edge)
+                          continue
+                      if (w & 0xfc000000 == 0x94000000 or (w & 0xfffffc1f == 0xd63f0000 and rn != reg)) and 19 <= reg <= 28:
+                          # Dependency only. A separate ABI veto applies to the candidate.
+                          counts["split_callee_saved_crossings"] += 1
+                          todo.append(pos + 4)
+                          continue
+                      if pos in switches and rn != reg:
+                          todo.extend(switches[pos])
+                          continue
+                      if rn == reg and (w & 0xff800000 == 0x91000000 or w & 0x3fc00000 in (0x39000000, 0x39400000, 0x3d000000, 0x3d400000)
+                                        or w & 0xffc00000 in (0x3d800000, 0x3dc00000)):
+                          if w & 0xff800000 == 0x91000000:
+                              width, shift = 1, (12 if w & (1 << 22) else 0)
+                          else:
+                              if not w & (1 << 26) and not w & (1 << 22) and rd == reg:
+                                  return False, uses
+                              shift = 4 if w & (1 << 23) else w >> 30
+                              width = 1 << shift
+                          target = page + (((w >> 10) & 4095) << shift)
+                          for segments, va in ((destination, target), (source, target - slide)):
+                              if not any(seg["va"] <= va <= seg["va"] + seg.get("size", 0) - width
+                                         for seg in segments):
+                                  return False, uses
+                          uses.add(pos)
+                          continue
+                      if w & 0x7fc00000 == 0x29400000 and rn != reg and reg in (rd, (w >> 10) & 31):
+                          continue
+                      if (w & 0x1f000000 == 0x10000000 or w & 0x7f800000 in (0x12800000, 0x52800000)
+                              or (w & 0xffc00000 in (0xf9400000, 0xb9400000, 0x39400000, 0x79400000) and rn != reg)
+                              or (w & 0x1f800000 in (0x11000000, 0x12000000) and rn != reg)
+                              or (w & 0x1f000000 in (0x0a000000, 0x0b000000) and reg not in (rn, rm))):
+                          if rd != reg:
+                              todo.append(pos + 4)
+                          continue
+                      if ((w & 0x3fe00800 == 0x1a800000 and reg not in (rd, rn, rm))
+                              or (w & 0x3fe00410 == 0x3a400000 and reg not in (rn, rm))
+                              or (w & 0x7fe00000 == 0x1b000000 and reg not in (rd, rn, rm, (w >> 10) & 31))
+                              or (w & 0x7f800000 == 0x72800000 and rd != reg)
+                              or (w & 0x3b200c00 == 0x38200800 and w & 0x00400000 and reg not in (rd, rn, rm))
+                              or (w & 0xffe00c00 == 0xb8a00800 and reg not in (rd, rn, rm))
+                              or (w & 0x3fe00400 in (0x38000400, 0x38400400) and reg not in (rn, rd))
+                              or (w & 0xffc00000 == 0x39c00000 and reg not in (rd, rn))
+                              or (w & 0xffe00c00 == 0x3cc00000 and rn != reg)
+                              or (w & 0xfffffc00 in (0x0e1c3c00, 0x0e143c00, 0x0e0c3c00, 0x0e043c00) and rd != reg)
+                              or (w & 0x1f800000 == 0x13000000 and reg not in (rd, rn))
+                              or (w & 0xffe0fc00 == 0x9bc07c00 and reg not in (rd, rn, rm))
+                              or (w & 0x7fe0fc00 in (0x1ac00800, 0x1ac02000, 0x1ac02400) and reg not in (rd, rn, rm))
+                              or (w & 0xffc00000 in (0xfd400000, 0x3dc00000) and rn != reg)
+                              or (w & 0xffe00400 in (0x3c800400, 0x3cc00400) and rn != reg)
+                              or (w & 0xbffffc00 == 0x0f08a400)
+                              or (w & 0xffe08400 == 0x6e000000)
+                              or (w & 0xffe00c00 == 0x3c800000 and rn != reg)
+                              or (w & 0xfffffc00 in (0x889ffc00, 0x885ffc00) and reg not in (rn, rd))
+                              or (w & 0xffe0fc00 == 0x8800fc00 and reg not in (rn, rd, rm))
+                              or (w & 0x9ff80c00 == 0x0f000400)
+                              or independent_vector_memory(w, reg)
+                              or w == 0xd503201f or independent_memory(w, reg)):
+                          todo.append(pos + 4)
+                          continue
+                      return False, uses
+                  return True, uses
 
               object_sites = []
               classes = {}
@@ -1371,6 +1425,13 @@ jobs:
                               add, = struct.unpack_from("<I", blob, use_index)
                               scope = "taken_edge"
                           if destination_register == 31 or (add >> 5) & 31 != destination_register:
+                              if split_path and destination_register != 31:
+                                  page, _ = emit.pc_relative_target(word, pc + slide)
+                                  complete, uses = check_page_paths(blob, address, literals, [index + 4],
+                                                                    destination_register, page, switches)
+                                  if complete and uses:
+                                      counts["graph_adrp_first_use_mapped"] += 1
+                                      continue
                               counts["adrp_requires_dataflow"] += 1
                               continue
                           page, _ = emit.pc_relative_target(word, pc + slide)
@@ -1408,8 +1469,9 @@ jobs:
                               mapped = any(seg["va"] <= target <= seg["va"] + seg["size"] - width
                                            for seg in destination)
                           if split_path:
-                              if scope != "taken_edge" and alternate_paths_end(
-                                      blob, address, literals, split_edges, destination_register, use_index):
+                              complete, uses = check_page_paths(blob, address, literals, [index + 4],
+                                                                destination_register, page, switches)
+                              if complete and uses:
                                   counts["adrp_alternate_edge_closed"] += 1
                               else:
                                   counts["adrp_alternate_edge_pending"] += 1
@@ -1640,8 +1702,12 @@ jobs:
                      and audit["br_stub_kernel"] == 0  # Matching exports alone do not prove kernel ABI.
                      and slots.get("matching_slot_symbol", 0) == slots.get("nominal_type", 0) > 0
                      and slots.get("safe_metacast", 0) > 0)
+              call_crossings = audit["adrp_callee_saved_crossings"] + audit["split_callee_saved_crossings"]
+              if call_crossings and not abi:
+                  flow = relocation = False
               return {
                   "candidate_sha256": report["candidate_sha256"],
+                  "adrp_call_crossings": call_crossings,
                   "register_dataflow_qualified": flow,
                   "adrp_split_paths_closed": audit["adrp_alternate_edge_closed"],
                   "adrp_split_paths_pending": audit["adrp_alternate_edge_pending"],
