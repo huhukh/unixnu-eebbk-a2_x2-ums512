@@ -509,9 +509,9 @@ jobs:
                           stop = "stack_or_zero"
                           break
                   if not argument and len(operations) >= 2 and operations[0][0] == "load" and operations[1] == ("load", 0):
-                      x1 = None
+                      x1 = x1_kind = None
                       if direct_source is not None:
-                          x1, _ = trace_call(blob, address, stop_pc - address - slide, 1, literals, argument=True)
+                          x1, x1_kind = trace_call(blob, address, stop_pc - address - slide, 1, literals, argument=True)
                       if origin is not None:
                           stop = "static_origin"
                           stop_pc = pc
@@ -519,7 +519,7 @@ jobs:
                           "call": address + index + slide, "slot_offset": operations[0][1],
                           "base_register": register, "base_operations": operations[2:],
                           "origin": stop, "origin_pc": stop_pc, "address": origin,
-                          "crossed_calls": crossed_calls, "source_callee": direct_source, "x1_candidate": x1,
+                          "crossed_calls": crossed_calls, "source_callee": direct_source, "x1_candidate": x1, "x1_source": x1_kind,
                       })
                       counts[f"object_origin_{stop}"] += 1
                   if register == 31:
@@ -534,9 +534,11 @@ jobs:
                           return None, "multiple_loads"
                       return None, "load" if loads else "register"
                   value = origin
-                  for op, delta in reversed(operations):
+                  for remaining, (op, delta) in enumerate(reversed(operations), 1):
                       value += delta
                       if op == "load":
+                          if argument and remaining == len(operations) and value not in fixups:
+                              return value, "global_slot"
                           value = fixups.get(value)
                           if value is None:
                               return None, "missing_fixup"
@@ -641,6 +643,16 @@ jobs:
                                   and destination_register not in (
                                       next_word & 31, (next_word >> 5) & 31, (next_word >> 16) & 31)
                               )
+                              # Pre/post-index forms also update Rn. Cross them
+                              # only if neither written register is tracked.
+                              independent_writeback = (
+                                  next_word & 0x3fe00400 in (0x38000400, 0x38400400)
+                                  and destination_register not in (next_word & 31, (next_word >> 5) & 31)
+                              )
+                              vector_writeback = (
+                                  next_word & 0xffe00400 in (0x3c800400, 0x3cc00400)
+                                  and (next_word >> 5) & 31 != destination_register
+                              )
                               # Conditional compare updates NZCV only.
                               flag_compare = next_word & 0x3fe00410 == 0x3a400000
                               independent_multiply = (
@@ -651,6 +663,7 @@ jobs:
                               )
                               if not (next_word == 0xd503201f or writes_other_register or alu_other
                                       or simd_duplicate or independent_multiply or flag_compare
+                                      or independent_writeback or vector_writeback
                                       or independent_select or independent_logical or independent_indexed
                                       or writes_other_address or copies_to_other_register
                                       or arithmetic_on_other_register or conditional_fallthrough
@@ -721,8 +734,11 @@ jobs:
               stock = prelink.macho(original)
               stock_exports = prelink.exports(original, stock)
               stock_tables = {}
+              stock_meta = {}
               for address, names in stock_exports.items():
                   for symbol in names:
+                      if symbol.endswith("9metaClassE"):
+                          stock_meta.setdefault(symbol, set()).add(address)
                       if symbol.startswith("__ZTV"):
                           stock_tables.setdefault(symbol, set()).add(address)
               stock_boundaries = sorted(stock_exports)
@@ -778,11 +794,36 @@ jobs:
                       continue
                   if name == cast:
                       counts["safe_metacast"] += 1
-                      meta = site.get("x1_candidate")
+                      meta = site.get("x1_global_slot", site.get("x1_candidate"))
                       if meta is None:
                           counts["cast_argument_unresolved"] += 1
                           continue
                       symbols = exports.get(meta, [])
+                      if site.get("x1_source") == "global_slot":
+                          site["x1_global_slot"] = meta
+                          site["x1_candidate"] = None
+                          counts["cast_global_slot"] += 1
+                          if len(symbols) != 1 or not symbols[0].startswith("__ZN") or not symbols[0].endswith("9metaClassE"):
+                              counts["cast_global_unrecognized"] += 1
+                              continue
+                          field = symbols[0]
+                          expected = field[:-len("9metaClassE")] + "10gMetaClassE"
+                          originals = stock_meta.get(field, set())
+                          pointer = read(meta, "<Q")
+                          if not pointer or len(originals) != 1:
+                              counts["cast_global_unavailable"] += 1
+                              continue
+                          original_field, = originals
+                          off = prelink.backed_offset(stock["segments"], original_field, 8, len(original))
+                          original_pointer, = struct.unpack_from("<Q", original, off)
+                          symbols = exports.get(pointer[0], [])
+                          if expected not in symbols or expected not in stock_exports.get(original_pointer, []):
+                              counts["cast_global_mismatch"] += 1
+                              continue
+                          site["x1_candidate"] = pointer[0]
+                          site["stock_metaclass"] = original_pointer
+                          site["metaclass_symbol"] = expected
+                          counts["cast_global_matched"] += 1
                       if not symbols:
                           counts["cast_argument_without_symbol"] += 1
                           continue
@@ -912,7 +953,7 @@ jobs:
               print(f"Nominal object dispatch: {slots}", flush=True)
               qualification = qualify_prelink(report, audit)
               qualification["nominal_dispatch"] = slots
-              if slots.get("slot_symbol_mismatch") or slots.get("stock_target_invalid"):
+              if any(slots.get(key) for key in ("slot_symbol_mismatch", "stock_target_invalid", "cast_global_mismatch")):
                   qualification["abi_qualified"] = False
                   qualification["loadable"] = False
               report["c21y_validation"] = qualification
