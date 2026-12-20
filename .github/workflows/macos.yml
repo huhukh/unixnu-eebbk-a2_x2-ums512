@@ -383,6 +383,39 @@ jobs:
                           old.get(entry["target"], ())).intersection(new.get(entry["new_target"], ()))}
 
 
+          def same_register_leaf(original, candidate, source, destination, old, new, prelink):
+              """Compare entire straight-line leaf bodies; reject memory, SP and unknown operations."""
+              for offset in range(0, 64, 4):
+                  pair = []
+                  for data, segments, start in ((original, source, old), (candidate, destination, new)):
+                      at = start + offset
+                      if at % 4 or not any(seg["initprot"] & 4 and not seg["initprot"] & 2
+                                           and seg["va"] <= at <= seg["va"] + seg["filesize"] - 4
+                                           for seg in segments):
+                          return False
+                      file_at = prelink.backed_offset(segments, at, 4, len(data))
+                      pair.append(struct.unpack_from("<I", data, file_at)[0])
+                  w, other = pair
+                  if w != other:
+                      return False
+                  if w == 0xd65f03c0:
+                      return True
+                  if w == 0xd503201f:
+                      continue
+                  if w & 31 > 17:
+                      return False
+                  if w & 0x7f800000 in (0x12800000, 0x52800000, 0x72800000):
+                      if w >> 31 == 0 and w & (1 << 22):
+                          return False
+                      continue
+                  if w & 0x1f800000 == 0x11000000 and (w >> 5) & 31 != 31:
+                      continue
+                  if w & 0x7fe0ffe0 == 0x2a0003e0:
+                      continue
+                  return False
+              return False
+
+
           def verify_br_stub(blob, index, pc, slide, incoming, literals, candidate, original,
                              destination, source, bindings, ranges, prelink, exports):
               """Prove a fixed ARM64 X16 stub destination, separately from its ABI."""
@@ -416,6 +449,8 @@ jobs:
               elif b["kind"] == "kernel":
                   old, new = exports()
                   if set(old.get(b["target"], ())).intersection(new.get(b["new_target"], ())):
+                      if same_register_leaf(original, candidate, source, destination, b["target"], b["new_target"], prelink):
+                          return "identical_leaf"
                       return "kernel"
               return None
 
@@ -525,6 +560,41 @@ jobs:
                   return (word & 0xff000010 == 0x54000000
                           or word & 0x7e000000 in (0x34000000, 0x36000000))
 
+              def alternate_paths_end(blob, address, literals, edges, reg, consumer):
+                  """Every taken arm must reach the same first use or kill the page first."""
+                  done, active = set(), set()
+                  def walk(pos):
+                      if pos in done or pos == consumer:
+                          return True
+                      if (pos in active or len(active) + len(done) >= 128 or pos % 4 or pos < 0
+                              or pos + 4 > len(blob) or any(lo <= address + pos < hi for lo, hi in literals)):
+                          return False
+                      active.add(pos)
+                      w, = struct.unpack_from("<I", blob, pos)
+                      rd, rn, rm = w & 31, (w >> 5) & 31, (w >> 16) & 31
+                      if w == 0xd65f03c0:
+                          ok = reg not in (0, 1, 30)
+                      elif conditional_branch(w):
+                          if w & 0x7e000000 in (0x34000000, 0x36000000) and rd == reg:
+                              return False
+                          ok = walk(emit.pc_relative_target(w, address + pos)[0] - address) and walk(pos + 4)
+                      elif w & 0xfc000000 == 0x14000000:
+                          ok = walk(emit.pc_relative_target(w, address + pos)[0] - address)
+                      elif (w & 0x1f000000 == 0x10000000 or w & 0x7f800000 in (0x12800000, 0x52800000)
+                            or (w & 0xffc00000 in (0xf9400000, 0xb9400000, 0x39400000, 0x79400000) and rn != reg)
+                            or (w & 0x1f800000 in (0x11000000, 0x12000000) and rn != reg)
+                            or (w & 0x1f000000 in (0x0a000000, 0x0b000000) and reg not in (rn, rm))):
+                          ok = rd == reg or walk(pos + 4)
+                      elif w == 0xd503201f or independent_memory(w, reg):
+                          ok = walk(pos + 4)
+                      else:
+                          return False
+                      active.remove(pos)
+                      if ok:
+                          done.add(pos)
+                      return ok
+                  return bool(edges) and all(walk(pos) for pos in sorted(edges))
+
               object_sites = []
               classes = {}
               stub_cache = {}
@@ -607,16 +677,31 @@ jobs:
                       table = emit.pc_relative_target(page, address + end - 20)[0] + ((add >> 10) & 4095) - address
                       if table % width or (not compact and table < 0):
                           continue
+                      guard_reg, copied_w = idx, False
                       for pos in range(end - 24, max(7, end - 256), -4):
                           op, = struct.unpack_from("<I", blob, pos)
                           if op & 0xff00001f == 0x54000008:
                               byte, cmp = struct.unpack_from("<II", blob, pos - 8)
                               bound = (cmp >> 10) & 4095
-                              zero_extended = (byte & 31 == idx and (byte & 0xffc00000 in
-                                               (0x39400000, 0xb9400000, 0x79400000, 0x51000000, 0x11000000)
-                                               or byte & 0xffe0ffe0 == 0x2a0003e0))
+                              zero_extended = copied_w
+                              if not copied_w:
+                                  for loc in range(pos - 8, max(-1, pos - 72), -4):
+                                      if (loc + 4 in sources or address + loc + 4 in incoming
+                                              or any(lo <= address + loc < hi for lo, hi in literals)):
+                                          break
+                                      regop, = struct.unpack_from("<I", blob, loc)
+                                      if regop & 31 == guard_reg:
+                                          zero_extended = (regop & 0xffc00000 in (
+                                              0x39400000, 0xb9400000, 0x79400000, 0x51000000, 0x11000000)
+                                              or regop & 0xffe0ffe0 == 0x2a0003e0
+                                              or regop & 0xff200000 in (0x0b000000, 0x4b000000)
+                                              or regop & 0xff800000 == 0x12000000)
+                                          break
+                                      if regop & 0x1f000000 not in (0x0a000000, 0x0b000000, 0x11000000,
+                                                                     0x12000000, 0x13000000, 0x1b000000):
+                                          break
                               if (not zero_extended
-                                      or cmp & 0xffc003ff != (0x7100001f | idx << 5)
+                                      or cmp & 0xffc003ff != (0x7100001f | guard_reg << 5)
                                       or bound > 255 or (not compact and table + 4 * (bound + 1) > len(blob))
                                       or any(address + i in incoming for i in range(pos - 4, end + 4, 4))
                                       or pos - 4 in sources or pos in sources
@@ -648,7 +733,13 @@ jobs:
                               for t in targets:
                                   sources.setdefault(t, []).append(end)
                               break
-                          if (op & 31 == idx or op & 0x1f000000 not in
+                          if op & 0xffe0ffe0 == 0x2a0003e0 and op & 31 == guard_reg:
+                              guard_reg = (op >> 16) & 31
+                              if guard_reg == 31:
+                                  break
+                              copied_w = True
+                              continue
+                          if (op & 31 == guard_reg or op & 0x1f000000 not in
                                   (0x0a000000, 0x0b000000, 0x11000000, 0x12000000, 0x13000000, 0x1b000000)):
                               break
                   return sources, switches
@@ -1067,7 +1158,7 @@ jobs:
                           use_index = index + 4
                           followed_branch = False
                           split_path = False
-                          alternate_loads = set()
+                          alternate_loads, split_edges = set(), set()
                           seen_adrp = set()
                           for _ in range(96):
                               if use_index in seen_adrp:
@@ -1090,6 +1181,7 @@ jobs:
                                       continue
                                   split_path = True
                                   edge = dest - address
+                                  split_edges.add(edge)
                                   if (0 <= edge <= size - 4 and not any(
                                           lo <= dest < hi for lo, hi in literals)):
                                       consumer, = struct.unpack_from("<I", blob, edge)
@@ -1248,7 +1340,11 @@ jobs:
                               mapped = any(seg["va"] <= target <= seg["va"] + seg["size"] - width
                                            for seg in destination)
                           if split_path:
-                              counts["adrp_alternate_edge_pending"] += 1
+                              if scope != "taken_edge" and alternate_paths_end(
+                                      blob, address, literals, split_edges, destination_register, use_index):
+                                  counts["adrp_alternate_edge_closed"] += 1
+                              else:
+                                  counts["adrp_alternate_edge_pending"] += 1
                           region = "mapped" if mapped else "unmapped"
                           key = f"{scope}_adrp_{operation}_{region}"
                           counts[key] += 1
@@ -1455,7 +1551,7 @@ jobs:
                       and audit["direct_calls"] > 0 and calls > 0):
                   raise ValueError("Missing mandatory C21Y input coverage")
               if audit["br_total"] != sum(audit[k] for k in (
-                      "bounded_switch_sites", "br_stub_component", "br_stub_kernel", "indirect_branches_pending")):
+                      "bounded_switch_sites", "br_stub_component", "br_stub_kernel", "br_stub_identical_leaf", "indirect_branches_pending")):
                   raise ValueError("Indirect branch coverage inconsistent")
               # Split paths and indirect jumps are not settled by a mapped first use.
               flow = (pending == unmapped == audit["adrp_alternate_edge_pending"] == 0
@@ -1479,8 +1575,10 @@ jobs:
               return {
                   "candidate_sha256": report["candidate_sha256"],
                   "register_dataflow_qualified": flow,
+                  "adrp_split_paths_closed": audit["adrp_alternate_edge_closed"],
                   "adrp_split_paths_pending": audit["adrp_alternate_edge_pending"],
                   "indirect_branches_pending": audit["indirect_branches_pending"],
+                  "br_identical_leaf_targets": audit["br_stub_identical_leaf"],
                   "br_component_targets": audit["br_stub_component"],
                   "br_kernel_targets_abi_pending": audit["br_stub_kernel"],
                   "direct_abi_pending": audit["direct_call_outside_known_code"],
