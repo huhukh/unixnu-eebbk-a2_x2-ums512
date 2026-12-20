@@ -688,6 +688,8 @@ jobs:
                                   return False, uses
                           uses.add(pos)
                           continue
+                      if w & 0xfffffc00 == 0x885ffc00 and rn != reg and rd == reg:
+                          continue
                       if w & 0x7fc00000 == 0x29400000 and rn != reg and reg in (rd, (w >> 10) & 31):
                           continue
                       if (w & 0x1f000000 == 0x10000000 or w & 0x7f800000 in (0x12800000, 0x52800000)
@@ -714,6 +716,8 @@ jobs:
                               or (w & 0xffe00400 in (0x3c800400, 0x3cc00400) and rn != reg)
                               or (w & 0xbffffc00 == 0x0f08a400)
                               or (w & 0xffe08400 == 0x6e000000)
+                              or (w & 0xfffffc00 == 0x1e260000 and rd != reg)
+                              or w & 0xbfe0fc00 in (0x0ea01c00, 0x0e807800)
                               or (w & 0xffe00c00 == 0x3c800000 and rn != reg)
                               or (w & 0xfffffc00 in (0x889ffc00, 0x885ffc00) and reg not in (rn, rd))
                               or (w & 0xffe0fc00 == 0x8800fc00 and reg not in (rn, rd, rm))
@@ -784,7 +788,7 @@ jobs:
                           continue
                       target, _ = emit.pc_relative_target(word, address + pos)
                       sources.setdefault(target - address, []).append(pos)
-                  # Recognize bounded relative switches with signed words or scaled bytes.
+                  # Recognize bounded relative switches with signed words, scaled bytes or halfwords.
                   # Verify the range guard, index preservation, local table and all
                   # destinations before adding any predecessor to the graph.
                   switches = {}
@@ -793,10 +797,22 @@ jobs:
                       if br & 0xfffffc1f != 0xd61f0000:
                           continue
                       page, add, adr, load, combine = struct.unpack_from("<5I", blob, end - 20)
-                      target, base, idx, tmp = (br >> 5) & 31, page & 31, (load >> 16) & 31, load & 31
-                      compact = load & 0xffe0ffe0 == (0x38606800 | base << 5)
+                      page_pos, guard_start = end - 20, end - 24
+                      if add & 0xff00001f == 0x54000008 and end >= 32:
+                          # The table pointer can be materialized before CMP/B.HI.
+                          page_pos, guard_start = end - 28, end - 16
+                          page, add = struct.unpack_from("<II", blob, page_pos)
+                          if any(i in sources or address+i in incoming for i in range(page_pos + 4, end + 4, 4)):
+                              continue
+                          if any(lo < address + end + 4 and address + page_pos < hi for lo, hi in literals):
+                              continue
+                      target, base, idx, tmp = (br >> 5) & 31, (load >> 5) & 31, (load >> 16) & 31, load & 31
+                      if page & 31 != base:
+                          continue
+                      half = load & 0xffe0ffe0 == (0x78607800 | base << 5)
+                      compact = half or load & 0xffe0ffe0 == (0x38606800 | base << 5)
                       scale = 4 if compact else 1
-                      width = 1 if compact else 4
+                      width = 2 if half else (1 if compact else 4)
                       if (len({target, base, idx, tmp, 31}) != 5
                               or page & 0x9f000000 != 0x90000000
                               or add & 0xffc003ff != (0x91000000 | base << 5 | base)
@@ -804,17 +820,17 @@ jobs:
                               or (not compact and load & 0xffe0ffe0 != (0xb8a07800 | base << 5))
                               or combine != ((0x8b000800 if compact else 0x8b000000) | tmp << 16 | target << 5 | target)):
                           continue
-                      table = emit.pc_relative_target(page, address + end - 20)[0] + ((add >> 10) & 4095) - address
+                      table = emit.pc_relative_target(page, address + page_pos)[0] + ((add >> 10) & 4095) - address
                       if table % width or (not compact and table < 0):
                           continue
                       guard_reg, copied_w = idx, False
-                      for pos in range(end - 24, max(7, end - 256), -4):
+                      for pos in range(guard_start, max(7, end - 256), -4):
                           op, = struct.unpack_from("<I", blob, pos)
                           if op & 0xff00001f == 0x54000008:
                               byte, cmp = struct.unpack_from("<II", blob, pos - 8)
                               bound = (cmp >> 10) & 4095
-                              zero_extended = copied_w
-                              if not copied_w:
+                              zero_extended = copied_w or bool(cmp & (1 << 31))
+                              if not zero_extended:
                                   for loc in range(pos - 8, max(-1, pos - 72), -4):
                                       if (loc + 4 in sources or address + loc + 4 in incoming
                                               or any(lo <= address + loc < hi for lo, hi in literals)):
@@ -827,11 +843,13 @@ jobs:
                                               or regop & 0xff200000 in (0x0b000000, 0x4b000000)
                                               or regop & 0xff800000 == 0x12000000)
                                           break
+                                      if independent_memory(regop, guard_reg) or independent_vector_memory(regop, guard_reg):
+                                          continue
                                       if regop & 0x1f000000 not in (0x0a000000, 0x0b000000, 0x11000000,
                                                                      0x12000000, 0x13000000, 0x1b000000):
                                           break
                               if (not zero_extended
-                                      or cmp & 0xffc003ff != (0x7100001f | guard_reg << 5)
+                                      or cmp & 0x7fc003ff != (0x7100001f | guard_reg << 5)
                                       or bound > 255 or (not compact and table + 4 * (bound + 1) > len(blob))
                                       or any(address + i in incoming for i in range(pos - 4, end + 4, 4))
                                       or pos - 4 in sources or pos in sources
@@ -841,14 +859,16 @@ jobs:
                               default = emit.pc_relative_target(op, address + pos)[0] - address
                               if compact:
                                   old_va, new_va = address + table, address + table + slide
+                                  length = (bound + 1) * width
                                   if not any(seg["initprot"] == 1 and seg["va"] <= new_va
-                                             and new_va + bound < seg["va"] + seg["filesize"] for seg in destination):
+                                             and new_va + length <= seg["va"] + seg["filesize"] for seg in destination):
                                       break
-                                  old_at = prelink.backed_offset(source, old_va, bound + 1, len(original))
-                                  new_at = prelink.backed_offset(destination, new_va, bound + 1, len(candidate))
-                                  offsets = candidate[new_at:new_at + bound + 1]
-                                  if len(offsets) != bound + 1 or offsets != original[old_at:old_at + bound + 1]:
+                                  old_at = prelink.backed_offset(source, old_va, length, len(original))
+                                  new_at = prelink.backed_offset(destination, new_va, length, len(candidate))
+                                  raw = candidate[new_at:new_at + length]
+                                  if len(raw) != length or raw != original[old_at:old_at + length]:
                                       break
+                                  offsets = struct.unpack(f"<{bound+1}H", raw) if half else raw
                               else:
                                   offsets = struct.unpack_from(f"<{bound+1}i", blob, table)
                               anchor = end + 4 if compact else end - 12
@@ -869,8 +889,10 @@ jobs:
                                   break
                               copied_w = True
                               continue
+                          if independent_memory(op, guard_reg) or independent_vector_memory(op, guard_reg):
+                              continue
                           if (op & 31 == guard_reg or op & 0x1f000000 not in
-                                  (0x0a000000, 0x0b000000, 0x11000000, 0x12000000, 0x13000000, 0x1b000000)):
+                                  (0x0a000000, 0x0b000000, 0x10000000, 0x11000000, 0x12000000, 0x13000000, 0x1b000000)):
                               break
                   return sources, switches
 
