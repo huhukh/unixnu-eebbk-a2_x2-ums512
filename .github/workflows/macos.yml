@@ -410,6 +410,10 @@ jobs:
                       return True
                   return word & 0x7f800000 == 0x29000000 and (word >> 10) & 31 != tracked
 
+              def conditional_branch(word):
+                  return (word & 0xff000010 == 0x54000000
+                          or word & 0x7e000000 in (0x34000000, 0x36000000))
+
               def trace_call(blob, address, index, register, literals):
                   """Resolve one straight-line path, stopping at unknown definitions."""
                   operations = []
@@ -430,7 +434,22 @@ jobs:
                           if not operations:
                               return origin, "literal"
                           break
-                      if rd == register and insn & 0xffc00000 == 0xf9400000:
+                      # A conditional branch leaves the registers intact on its
+                      # sequential edge. Other incoming edges remain unqualified.
+                      if conditional_branch(insn):
+                          continue
+                      if insn & 0xffc00000 == 0xa9400000 and register in (rd, (insn >> 10) & 31):
+                          if rd == (insn >> 10) & 31:
+                              break
+                          immediate = (insn >> 15) & 127
+                          delta = ((immediate ^ 64) - 64) * 8
+                          operations.append(("load", delta if register == rd else delta + 8))
+                          register = rn
+                      elif rd == register and insn & 0xffe00c00 == 0xf8400000:
+                          immediate = (insn >> 12) & 511
+                          operations.append(("load", (immediate ^ 256) - 256))
+                          register = rn
+                      elif rd == register and insn & 0xffc00000 == 0xf9400000:
                           operations.append(("load", ((insn >> 10) & 4095) * 8))
                           register = rn
                       elif rd == register and insn & 0xff800000 == 0x91000000:
@@ -445,7 +464,7 @@ jobs:
                               insn & 0x7fe0ffe0 == 0x2a0003e0
                               or insn & 0x7f800000 in (0x12800000, 0x52800000, 0x72800000)
                               or insn & 0x1f800000 == 0x11000000
-                              or insn & 0x1f000000 == 0x10000000):
+                              or insn & 0x1f000000 in (0x10000000, 0x0a000000, 0x0b000000)):
                           continue
                       else:
                           break
@@ -453,7 +472,11 @@ jobs:
                           return None, "stack_or_zero"
                   if origin is None:
                       loads = sum(op == "load" for op, _ in operations)
-                      return None, "multiple_loads" if loads > 1 else "load" if loads else "register"
+                      if loads > 1:
+                          if len(operations) == 2 and operations[1] == ("load", 0):
+                              return None, "zero_base_then_slot"
+                          return None, "multiple_loads"
+                      return None, "load" if loads else "register"
                   value = origin
                   for op, delta in reversed(operations):
                       value += delta
@@ -510,7 +533,7 @@ jobs:
                           destination_register = word & 31
                           use_index = index + 4
                           followed_branch = False
-                          for _ in range(32):
+                          for _ in range(96):
                               if use_index + 4 > size or any(
                                       start <= address + use_index < end for start, end in literals):
                                   break
@@ -539,10 +562,7 @@ jobs:
                                   and next_word & 31 != destination_register
                                   and (next_word >> 5) & 31 != destination_register
                               )
-                              conditional_fallthrough = (
-                                  next_word & 0xff000010 == 0x54000000
-                                  or next_word & 0x7e000000 in (0x34000000, 0x36000000)
-                              )
+                              conditional_fallthrough = conditional_branch(next_word)
                               # Shifted integer ALU operations write Rd and flags only.
                               alu_other = (
                                   next_word & 0x1f000000 in (0x0a000000, 0x0b000000)
@@ -550,8 +570,30 @@ jobs:
                                       next_word & 31, (next_word >> 5) & 31, (next_word >> 16) & 31)
                               )
                               simd_duplicate = next_word & 0xffe0fc00 == 0x4e000c00
+                              # Only cross operations that neither read nor define the tracked GPR.
+                              independent_select = (
+                                  next_word & 0x3fe00800 == 0x1a800000
+                                  and destination_register not in (
+                                      next_word & 31, (next_word >> 5) & 31, (next_word >> 16) & 31)
+                              )
+                              independent_logical = (
+                                  next_word & 0x1f800000 == 0x12000000
+                                  and destination_register not in (next_word & 31, (next_word >> 5) & 31)
+                              )
+                              independent_indexed = (
+                                  next_word & 0x3b200c00 == 0x38200800
+                                  and destination_register not in (
+                                      next_word & 31, (next_word >> 5) & 31, (next_word >> 16) & 31)
+                              )
+                              independent_multiply = (
+                                  next_word & 0x7fe00000 == 0x1b000000
+                                  and destination_register not in (
+                                      next_word & 31, (next_word >> 5) & 31,
+                                      (next_word >> 10) & 31, (next_word >> 16) & 31)
+                              )
                               if not (next_word == 0xd503201f or writes_other_register or alu_other
-                                      or simd_duplicate
+                                      or simd_duplicate or independent_multiply
+                                      or independent_select or independent_logical or independent_indexed
                                       or writes_other_address or copies_to_other_register
                                       or arithmetic_on_other_register or conditional_fallthrough
                                       or independent_memory(next_word, destination_register)):
