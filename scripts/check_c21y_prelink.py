@@ -372,3 +372,22 @@ for pairs,name in [([(0,0),(4,0)],"foo"), ([(0,0),(0,4)],"foo"), ([(0,16)],"foo"
     except ValueError: pass
     else: raise AssertionError((pairs,name))
 print("PASS: full LDP span, lane identity, kernel exports, alias collisions, and code/data binding")
+
+# One successor blocks before the other supplies a valid page consumer.
+branch=run((0x90000003,0xb5000061,0xd61f0100,0xd503201f,0xd503201f,0xf9400064))
+graph,=report["c21y_page_paths"]
+assert graph["uses"]==[0x1014] and graph["unresolved"][0]["reason"]=="unproven_branch"
+assert branch["page_graph_blocked_sites"]==branch["adrp_alternate_edge_pending"]==1
+branch=run((0x90000003,0xb5000041,0xf9400064,0xf97ffc63))
+graph,=report["c21y_page_paths"]
+assert graph["uses"]==[0x1008] and graph["unresolved"][0]["reason"]=="unmapped_operand"
+b=a.copy()
+b.update(page_graph_count=1,page_graph_consumers=1,page_graph_blocked_sites=1)
+check=q(dict(r,c21y_page_paths=[graph]),b,slots,4,1)
+assert check["adrp_graph_unmapped"]==1 and not check["loadable"]
+try: q(dict(r,c21y_page_paths=[]),b,slots,4,1)
+except ValueError: pass
+else: raise AssertionError("disappearing graph evidence")
+branch=run((0x90000003,0xb5000041,0xf9400064,0xa8c10fe1))
+assert branch["adrp_alternate_edge_closed"]==1
+print("PASS: disjoint ADRP arm evidence, unmapped sibling veto, missing report and LDP kill")

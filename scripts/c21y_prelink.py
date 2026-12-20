@@ -532,18 +532,25 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
         return (word & 0xff000010 == 0x54000000
                 or word & 0x7e000000 in (0x34000000, 0x36000000))
 
+    page_paths = []
+
     def check_page_paths(blob, address, literals, edges, reg, page, switches):
         """Follow ARM64 successors until the first page use or an independent definition."""
         todo, seen, uses = list(edges), set(), set()
         if not todo or reg == 31:
             return False, uses
+        rejected = {}
         while todo:
             pos = todo.pop()
             if pos in seen:
                 continue
-            if (len(seen) >= 1024 or pos % 4 or pos < 0 or pos + 4 > len(blob)
+            if len(seen) >= 1024:
+                rejected[pos] = "path_budget"
+                break
+            if (pos % 4 or pos < 0 or pos + 4 > len(blob)
                     or any(lo <= address + pos < hi for lo, hi in literals)):
-                return False, uses
+                rejected[pos] = "outside_code"
+                continue
             seen.add(pos)
             w, = struct.unpack_from("<I", blob, pos)
             rd, rn, rm = w & 31, (w >> 5) & 31, (w >> 16) & 31
@@ -551,13 +558,15 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                 continue
             if conditional_branch(w):
                 if w & 0x7e000000 in (0x34000000, 0x36000000) and rd == reg:
-                    return False, uses
+                    rejected[pos] = "tested_page"
+                    continue
                 todo.extend((emit.pc_relative_target(w, address + pos)[0] - address, pos + 4))
                 continue
             if w & 0xfc000000 == 0x14000000:
                 edge = emit.pc_relative_target(w, address + pos)[0] - address
                 if edge == pos:
-                    return False, uses
+                    rejected[pos] = "self_loop"
+                    continue
                 todo.append(edge)
                 continue
             if w & 0xfc000000 == 0x94000000:
@@ -577,7 +586,8 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                         new_names.get(binding["new_target"], ()))
                     if symbols.intersection({"_panic", "___stack_chk_fail"}):
                         counts["adrp_panic_exit_pending"] += 1
-                        return False, uses
+                        rejected[pos] = "panic_stub"
+                        continue
             if (w & 0xfc000000 == 0x94000000 or (w & 0xfffffc1f == 0xd63f0000 and rn != reg)) and 19 <= reg <= 28:
                 # Dependency only. A separate ABI veto applies to the candidate.
                 counts["split_callee_saved_crossings"] += 1
@@ -591,7 +601,8 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                 if page % width or any(not any(
                         seg["va"] <= va <= seg["va"] + seg.get("size", 0) - width for seg in segments)
                         for segments, va in ((destination, page), (source, page - slide))):
-                    return False, uses
+                    rejected[pos] = "unmapped_atomic"
+                    continue
                 uses.add(pos)
                 continue
             if rn == reg and (w & 0xff800000 == 0x91000000 or w & 0x3fc00000 in (0x39000000, 0x39400000, 0x3d000000, 0x3d400000)
@@ -600,19 +611,27 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                     width, shift = 1, (12 if w & (1 << 22) else 0)
                 else:
                     if not w & (1 << 26) and not w & (1 << 22) and rd == reg:
-                        return False, uses
+                        rejected[pos] = "store_page_value"
+                        continue
                     shift = 4 if w & (1 << 23) else w >> 30
                     width = 1 << shift
                 target = page + (((w >> 10) & 4095) << shift)
-                for segments, va in ((destination, target), (source, target - slide)):
-                    if not any(seg["va"] <= va <= seg["va"] + seg.get("size", 0) - width
-                               for seg in segments):
-                        return False, uses
+                if not all(any(seg["va"] <= va <= seg["va"] + seg.get("size", 0) - width
+                               for seg in segments)
+                           for segments, va in ((destination, target), (source, target - slide))):
+                    rejected[pos] = "unmapped_operand"
+                    continue
                 uses.add(pos)
                 continue
             if w & 0xfffffc00 == 0x885ffc00 and rn != reg and rd == reg:
                 continue
-            if w & 0x7fc00000 == 0x29400000 and rn != reg and reg in (rd, (w >> 10) & 31):
+            if (w & 0x7fc00000 == 0x29400000 or
+                    (rn == 31 and w & 0x7fc00000 in (0x28c00000, 0x29c00000))):
+                second = (w >> 10) & 31
+                if rn == reg or rd == second:
+                    rejected[pos] = "ambiguous_pair"
+                elif reg not in (rd, second):
+                    todo.append(pos + 4)
                 continue
             if (w & 0x1f000000 == 0x10000000 or w & 0x7f800000 in (0x12800000, 0x52800000)
                     or (w & 0xffc00000 in (0xf9400000, 0xb9400000, 0x39400000, 0x79400000) and rn != reg)
@@ -639,7 +658,8 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                     or (w & 0xbffffc00 == 0x0f08a400)
                     or (w & 0xffe08400 == 0x6e000000)
                     or (w & 0xfffffc00 == 0x1e260000 and rd != reg)
-                    or w & 0xbfe0fc00 in (0x0ea01c00, 0x0e807800, 0x0ea08400)
+                    or w & 0xbfe0fc00 in (0x0ea01c00, 0x0e807800, 0x0ea08400, 0x2e201c00)
+                    or (w & 0xffc00000 == 0x79800000 and reg not in (rd, rn))
                     or (w & 0xffe00c00 == 0x3c800000 and rn != reg)
                     or (w & 0xfffffc00 in (0x889ffc00, 0x885ffc00) and reg not in (rn, rd))
                     or (w & 0xffe0fc00 == 0x8800fc00 and reg not in (rn, rd, rm))
@@ -648,8 +668,29 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                     or w == 0xd503201f or independent_memory(w, reg)):
                 todo.append(pos + 4)
                 continue
-            return False, uses
-        return True, uses
+            if w & 0xfffffc1f == 0xd61f0000:
+                rejected[pos] = "unproven_branch"
+            elif w & 0xffe0001f == 0xd4200000:
+                rejected[pos] = "trap"
+            else:
+                rejected[pos] = "unsupported"
+            continue
+        # A witness on one branch cannot cancel a failed sibling.
+        if not uses and not rejected:
+            rejected[edges[0]] = "no_consumer"
+        page_paths.append({
+            "adrp": address + edges[0] - 4 + slide, "page": page, "register": reg,
+            "uses": [address + t + slide for t in sorted(uses)],
+            "unresolved": [{"pc": address + t + slide, "reason": reason,
+                            "instruction": struct.unpack_from("<I", blob, t)[0]
+                            if 0 <= t <= len(blob) - 4 else None}
+                           for t, reason in sorted(rejected.items())],
+        })
+        counts["page_graph_count"] += 1
+        counts["page_graph_nodes"] += len(seen)
+        counts["page_graph_consumers"] += len(uses)
+        counts["page_graph_blocked_sites"] += bool(rejected)
+        return not rejected, uses
 
     object_sites = []
     classes = {}
@@ -1446,8 +1487,10 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                         page, _ = emit.pc_relative_target(word, pc + slide)
                         complete, uses = check_page_paths(blob, address, literals, [index + 4],
                                                           destination_register, page, switches)
-                        if complete and uses:
+                        if uses:
                             counts["graph_adrp_first_use_mapped"] += 1
+                            if not complete:
+                                counts["adrp_alternate_edge_pending"] += 1
                             continue
                     counts["adrp_requires_dataflow"] += 1
                     continue
@@ -1497,6 +1540,7 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                 counts[key] += 1
     report["c21y_class_names"] = {str(addr): next(iter(names)) for addr, names in classes.items()
                                     if len(names) == 1}
+    report["c21y_page_paths"] = page_paths
     report["c21y_object_sites"] = object_sites
     return counts
 
@@ -1706,8 +1750,17 @@ def qualify_prelink(report, audit, slots, verified_encodings, static_fixups):
     if audit["br_total"] != sum(audit[k] for k in (
             "bounded_switch_sites", "br_stub_component", "br_stub_kernel", "br_stub_identical_leaf", "indirect_branches_pending")):
         raise ValueError("Indirect branch coverage inconsistent")
+    graphs = report.get("c21y_page_paths", [])
+    graph_unmapped = sum(e["reason"] in ("unmapped_operand", "unmapped_atomic")
+                         for g in graphs for e in g["unresolved"])
+    if (len({g["adrp"] for g in graphs}) != len(graphs)
+            or len(graphs) != audit["page_graph_count"]
+            or any(not g["uses"] and not g["unresolved"] for g in graphs)
+            or sum(len(g["uses"]) for g in graphs) != audit["page_graph_consumers"]
+            or sum(bool(g["unresolved"]) for g in graphs) != audit["page_graph_blocked_sites"]):
+        raise ValueError("ADRP graph evidence differs from coverage")
     # Split paths and indirect jumps are not settled by a mapped first use.
-    flow = (pending == unmapped == audit["adrp_alternate_edge_pending"] == 0
+    flow = (pending == unmapped == graph_unmapped == audit["adrp_alternate_edge_pending"] == audit["page_graph_blocked_sites"] == 0
             and audit["indirect_branches_pending"] == 0)
     relocation = flow and covered == audit["adrp_total"]
     unresolved_slots = {key: slots[key] for key in (
@@ -1734,6 +1787,10 @@ def qualify_prelink(report, audit, slots, verified_encodings, static_fixups):
         flow = relocation = False
     return {
         "candidate_sha256": report["candidate_sha256"],
+        "adrp_graph_unmapped": graph_unmapped,
+        "adrp_graph_sites": len(graphs), "adrp_graph_blocked": audit["page_graph_blocked_sites"],
+        "adrp_graph_consumers": audit["page_graph_consumers"],
+        "adrp_graph_reasons": dict(Counter(edge["reason"] for g in graphs for edge in g["unresolved"])),
         "adrp_call_crossings": call_crossings,
         "register_dataflow_qualified": flow,
         "adrp_split_paths_closed": audit["adrp_alternate_edge_closed"],
