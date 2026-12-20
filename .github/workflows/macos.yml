@@ -414,16 +414,39 @@ jobs:
                   return (word & 0xff000010 == 0x54000000
                           or word & 0x7e000000 in (0x34000000, 0x36000000))
 
+              object_sites = []
+
               def trace_call(blob, address, index, register, literals):
                   """Resolve one straight-line path, stopping at unknown definitions."""
                   operations = []
                   origin = None
-                  for pos in range(index - 4, max(-4, index - 65 * 4), -4):
+                  crossed_calls = 0
+                  direct_source = None
+                  stop = "window_limit"
+                  stop_pc = None
+                  for pos in range(index - 4, max(-4, index - 129 * 4), -4):
                       if any(start <= address + pos < end for start, end in literals):
+                          stop = "inline_data"
                           break
                       insn, = struct.unpack_from("<I", blob, pos)
                       rd, rn = insn & 31, (insn >> 5) & 31
                       pc = address + pos + slide
+                      direct = insn & 0xfc000000 == 0x94000000
+                      indirect = insn & 0xfffffc1f == 0xd63f0000
+                      if direct or indirect:
+                          # AAPCS64 x19-x28 are callee-saved. Follow them only
+                          # for provenance, never as proof of a loaded target.
+                          if 19 <= register <= 28:
+                              crossed_calls += 1
+                              continue
+                          stop_pc = pc
+                          if register == 0:
+                              stop = "direct_result_x0" if direct else "indirect_result_x0"
+                              if direct:
+                                  direct_source, _ = emit.pc_relative_target(insn, pc)
+                          else:
+                              stop = "call_clobber"
+                          break
                       if rd == register and insn & 0x1f000000 == 0x10000000:
                           origin, _ = emit.pc_relative_target(insn, pc)
                           break
@@ -431,7 +454,7 @@ jobs:
                           immediate = (insn >> 5) & 0x7ffff
                           slot = pc + ((immediate ^ 0x40000) - 0x40000) * 4
                           origin = fixups.get(slot)
-                          if not operations:
+                          if not operations and not crossed_calls:
                               return origin, "literal"
                           break
                       # A conditional branch leaves the registers intact on its
@@ -458,6 +481,12 @@ jobs:
                           register = rn
                       elif rd == register and insn & 0xffe0ffe0 == 0xaa0003e0:
                           register = (insn >> 16) & 31
+                      # A base register used by a non-writeback load survives
+                      # unless it is also a destination (including W aliases).
+                      elif rd != register and insn & 0x3fc00000 == 0x39400000:
+                          continue
+                      elif insn & 0x7fc00000 == 0x29400000 and register not in (rd, (insn >> 10) & 31):
+                          continue
                       elif insn == 0xd503201f or independent_memory(insn, register):
                           continue
                       elif rd != register and (
@@ -467,9 +496,33 @@ jobs:
                               or insn & 0x1f000000 in (0x10000000, 0x0a000000, 0x0b000000)):
                           continue
                       else:
+                          stop_pc = pc
+                          if insn & 0xfffffc1f == 0xd65f0000:
+                              stop = "return_boundary"
+                          elif insn & 0xfc000000 == 0x14000000:
+                              stop = "branch_boundary"
+                          else:
+                              stop = "unknown_instruction"
                           break
                       if register == 31:
-                          return None, "stack_or_zero"
+                          stop_pc = pc
+                          stop = "stack_or_zero"
+                          break
+                  if len(operations) >= 2 and operations[0][0] == "load" and operations[1] == ("load", 0):
+                      if origin is not None:
+                          stop = "static_origin"
+                          stop_pc = pc
+                      object_sites.append({
+                          "call": address + index + slide, "slot_offset": operations[0][1],
+                          "base_register": register, "base_operations": operations[2:],
+                          "origin": stop, "origin_pc": stop_pc, "address": origin,
+                          "crossed_calls": crossed_calls, "source_callee": direct_source,
+                      })
+                      counts[f"object_origin_{stop}"] += 1
+                  if register == 31:
+                      return None, "stack_or_zero"
+                  if crossed_calls:
+                      return None, "callee_saved_path"
                   if origin is None:
                       loads = sum(op == "load" for op, _ in operations)
                       if loads > 1:
@@ -585,6 +638,8 @@ jobs:
                                   and destination_register not in (
                                       next_word & 31, (next_word >> 5) & 31, (next_word >> 16) & 31)
                               )
+                              # Conditional compare updates NZCV only.
+                              flag_compare = next_word & 0x3fe00410 == 0x3a400000
                               independent_multiply = (
                                   next_word & 0x7fe00000 == 0x1b000000
                                   and destination_register not in (
@@ -592,7 +647,7 @@ jobs:
                                       (next_word >> 10) & 31, (next_word >> 16) & 31)
                               )
                               if not (next_word == 0xd503201f or writes_other_register or alu_other
-                                      or simd_duplicate or independent_multiply
+                                      or simd_duplicate or independent_multiply or flag_compare
                                       or independent_select or independent_logical or independent_indexed
                                       or writes_other_address or copies_to_other_register
                                       or arithmetic_on_other_register or conditional_fallthrough
@@ -648,6 +703,7 @@ jobs:
                           region = "mapped" if mapped else "unmapped"
                           key = f"{scope}_adrp_{operation}_{region}"
                           counts[key] += 1
+              report["c21y_object_sites"] = object_sites
               return counts
 
 
@@ -678,6 +734,7 @@ jobs:
                   "indirect_calls": calls, "fallthrough_targets": tracked,
                   "without_fallthrough_target": calls - tracked,
                   "unresolved_by_source": unresolved,
+                  "object_sources": {k: v for k, v in audit.items() if k.startswith("object_origin_")},
                   "instruction_relocation_complete": relocation,
                   "abi_qualified": abi,
                   "loadable": relocation and abi and report.get("loadable") is True,
