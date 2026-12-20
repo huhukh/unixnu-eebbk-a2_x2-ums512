@@ -10,7 +10,7 @@ if not __debug__:
 sys.path.insert(0, sys.argv[1])
 import emit_prelink
 original = bytes(32)
-source = [dict(name="__PRELINK_INFO", va=0, filesize=4),dict(name="__TEXT",va=4096,size=4096)]
+source = [dict(name="__PRELINK_INFO", va=0, filesize=4,initprot=1),dict(name="__TEXT",va=4096,size=4096,filesize=4096,initprot=5)]
 code = [dict(name="__TEXT_EXEC", va=0x1000, filesize=8, size=8, initprot=5)]
 entry = dict(CFBundleIdentifier="driver", _PrelinkExecutableLoadAddr=4)
 report = dict(components=["driver"], slide=0, bindings=[], known_inline_data=[])
@@ -391,3 +391,28 @@ else: raise AssertionError("disappearing graph evidence")
 branch=run((0x90000003,0xb5000041,0xf9400064,0xa8c10fe1))
 assert branch["adrp_alternate_edge_closed"]==1
 print("PASS: disjoint ADRP arm evidence, unmapped sibling veto, missing report and LDP kill")
+
+def loop_case(middle=0xd503201f,back=0x17fffff9,stock=b'\x00\x01',entry=0xb0000013):
+    # x19 is established before the loop and preserved on the back edge.
+    ops=(entry,0x91000273,middle,0xf100051f,0x540000c8,0x10000089,
+         0x38686a6a,0x8b0a0929,0xd61f0120,back,0xd65f03c0)
+    raw=struct.pack("<11I",*ops)
+    data=raw+b'\x00\x01'
+    code[0].update(filesize=len(raw),size=len(raw))
+    table=dict(name="__DATA_CONST",va=0x2000,filesize=2,size=2,initprot=1)
+    mock=SimpleNamespace(macho=lambda image,at=0:{"segments":code+[table] if at or image is data else source+[table]},
+        backed_offset=lambda segments,va,size,length:len(raw) if va==0x2000 else (va if va<32 else 0),
+        unserialize_xml=lambda data:{"_PrelinkInfoDictionary":[entry_record]})
+    return audit.audit_call_boundaries(data,bytes(len(raw))+stock,report,mock,emit_prelink)
+entry_record=entry
+assert loop_case()["loop_switches"]==1
+assert loop_case(middle=0xaa0003f3)["indirect_branches_pending"]==1
+assert loop_case(back=0x17fffffd)["indirect_branches_pending"]==1
+assert loop_case(stock=b'\x00\x00')["indirect_branches_pending"]==1
+assert loop_case(entry=0xd503201f)["indirect_branches_pending"]==1
+branch=run((0x90000003,0xb5000041,0xf9400064,0xaa0303e8,0xf9400101,0xd61f0120))
+graph,=report['c21y_page_paths']
+assert 0x1010 in graph["uses"]
+assert any(v["register"]==3 for v in graph["unresolved"])
+assert branch["adrp_alternate_edge_pending"]==1
+print("PASS: loop table identity, back-edge guard, alias witnesses and pending sibling")

@@ -536,38 +536,47 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
 
     def check_page_paths(blob, address, literals, edges, reg, page, switches):
         """Follow ARM64 successors until the first page use or an independent definition."""
-        todo, seen, uses = list(edges), set(), set()
-        if not todo or reg == 31:
+        initial = reg
+        work = [(t, reg) for t in edges]
+        seen, uses = set(), set()
+        if not work or reg == 31:
             return False, uses
         rejected = {}
-        while todo:
-            pos = todo.pop()
-            if pos in seen:
+        while work:
+            pos, reg = work.pop()
+            if (pos, reg) in seen:
                 continue
             if len(seen) >= 1024:
-                rejected[pos] = "path_budget"
+                rejected[pos, reg] = "path_budget"
                 break
             if (pos % 4 or pos < 0 or pos + 4 > len(blob)
                     or any(lo <= address + pos < hi for lo, hi in literals)):
-                rejected[pos] = "outside_code"
+                rejected[pos, reg] = "outside_code"
                 continue
-            seen.add(pos)
+            seen.add((pos, reg))
             w, = struct.unpack_from("<I", blob, pos)
             rd, rn, rm = w & 31, (w >> 5) & 31, (w >> 16) & 31
+            if w & 0xffe0ffe0 == 0xaa0003e0 and rm == reg:
+                # Keep the old register live too. A use through either alias
+                # cannot discharge an unproven path through the other one.
+                work.append((pos + 4, reg))
+                if rd != 31 and rd != reg:
+                    work.append((pos + 4, rd))
+                continue
             if w == 0xd65f03c0 and reg not in (0, 1, 30):
                 continue
             if conditional_branch(w):
                 if w & 0x7e000000 in (0x34000000, 0x36000000) and rd == reg:
-                    rejected[pos] = "tested_page"
+                    rejected[pos, reg] = "tested_page"
                     continue
-                todo.extend((emit.pc_relative_target(w, address + pos)[0] - address, pos + 4))
+                work.extend(((emit.pc_relative_target(w, address + pos)[0] - address, reg), (pos + 4, reg)))
                 continue
             if w & 0xfc000000 == 0x14000000:
                 edge = emit.pc_relative_target(w, address + pos)[0] - address
                 if edge == pos:
-                    rejected[pos] = "self_loop"
+                    rejected[pos, reg] = "self_loop"
                     continue
-                todo.append(edge)
+                work.append((edge, reg))
                 continue
             if w & 0xfc000000 == 0x94000000:
                 # Do not infer a non-returning callee from a symbol alone.
@@ -586,22 +595,22 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                         new_names.get(binding["new_target"], ()))
                     if symbols.intersection({"_panic", "___stack_chk_fail"}):
                         counts["adrp_panic_exit_pending"] += 1
-                        rejected[pos] = "panic_stub"
+                        rejected[pos, reg] = "panic_stub"
                         continue
             if (w & 0xfc000000 == 0x94000000 or (w & 0xfffffc1f == 0xd63f0000 and rn != reg)) and 19 <= reg <= 28:
                 # Dependency only. A separate ABI veto applies to the candidate.
                 counts["split_callee_saved_crossings"] += 1
-                todo.append(pos + 4)
+                work.append((pos + 4, reg))
                 continue
             if pos in switches and rn != reg:
-                todo.extend(switches[pos])
+                work.extend((t, reg) for t in switches[pos])
                 continue
             if rn == reg and w & 0xfffffc00 in (0x885ffc00, 0xc85ffc00):
                 width = 8 if w >> 30 == 3 else 4
                 if page % width or any(not any(
                         seg["va"] <= va <= seg["va"] + seg.get("size", 0) - width for seg in segments)
                         for segments, va in ((destination, page), (source, page - slide))):
-                    rejected[pos] = "unmapped_atomic"
+                    rejected[pos, reg] = "unmapped_atomic"
                     continue
                 uses.add(pos)
                 continue
@@ -611,7 +620,7 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                     width, shift = 1, (12 if w & (1 << 22) else 0)
                 else:
                     if not w & (1 << 26) and not w & (1 << 22) and rd == reg:
-                        rejected[pos] = "store_page_value"
+                        rejected[pos, reg] = "store_page_value"
                         continue
                     shift = 4 if w & (1 << 23) else w >> 30
                     width = 1 << shift
@@ -619,7 +628,7 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                 if not all(any(seg["va"] <= va <= seg["va"] + seg.get("size", 0) - width
                                for seg in segments)
                            for segments, va in ((destination, target), (source, target - slide))):
-                    rejected[pos] = "unmapped_operand"
+                    rejected[pos, reg] = "unmapped_operand"
                     continue
                 uses.add(pos)
                 continue
@@ -629,16 +638,16 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                     (rn == 31 and w & 0x7fc00000 in (0x28c00000, 0x29c00000))):
                 second = (w >> 10) & 31
                 if rn == reg or rd == second:
-                    rejected[pos] = "ambiguous_pair"
+                    rejected[pos, reg] = "ambiguous_pair"
                 elif reg not in (rd, second):
-                    todo.append(pos + 4)
+                    work.append((pos + 4, reg))
                 continue
             if (w & 0x1f000000 == 0x10000000 or w & 0x7f800000 in (0x12800000, 0x52800000)
                     or (w & 0xffc00000 in (0xf9400000, 0xb9400000, 0x39400000, 0x79400000) and rn != reg)
                     or (w & 0x1f800000 in (0x11000000, 0x12000000) and rn != reg)
                     or (w & 0x1f000000 in (0x0a000000, 0x0b000000) and reg not in (rn, rm))):
                 if rd != reg:
-                    todo.append(pos + 4)
+                    work.append((pos + 4, reg))
                 continue
             if ((w & 0x3fe00800 == 0x1a800000 and reg not in (rd, rn, rm))
                     or (w & 0x3fe00410 == 0x3a400000 and reg not in (rn, rm))
@@ -666,25 +675,25 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                     or (w & 0x9ff80c00 == 0x0f000400)
                     or independent_vector_memory(w, reg)
                     or w == 0xd503201f or independent_memory(w, reg)):
-                todo.append(pos + 4)
+                work.append((pos + 4, reg))
                 continue
             if w & 0xfffffc1f == 0xd61f0000:
-                rejected[pos] = "unproven_branch"
+                rejected[pos, reg] = "unproven_branch"
             elif w & 0xffe0001f == 0xd4200000:
-                rejected[pos] = "trap"
+                rejected[pos, reg] = "trap"
             else:
-                rejected[pos] = "unsupported"
+                rejected[pos, reg] = "unsupported"
             continue
         # A witness on one branch cannot cancel a failed sibling.
         if not uses and not rejected:
-            rejected[edges[0]] = "no_consumer"
+            rejected[edges[0], initial] = "no_consumer"
         page_paths.append({
-            "adrp": address + edges[0] - 4 + slide, "page": page, "register": reg,
+            "adrp": address + edges[0] - 4 + slide, "page": page, "register": initial,
             "uses": [address + t + slide for t in sorted(uses)],
-            "unresolved": [{"pc": address + t + slide, "reason": reason,
+            "unresolved": [{"pc": address + t + slide, "register": alias, "reason": reason,
                             "instruction": struct.unpack_from("<I", blob, t)[0]
                             if 0 <= t <= len(blob) - 4 else None}
-                           for t, reason in sorted(rejected.items())],
+                           for (t, alias), reason in sorted(rejected.items())],
         })
         counts["page_graph_count"] += 1
         counts["page_graph_nodes"] += len(seen)
@@ -776,6 +785,121 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                 todo.append((start - 4, blob[start-4:start] + seq, history + (end,)))
         return None
 
+    def switch_preserves(w, reg):
+        """Whitelist effects for a loop-carried table pointer or zero-extended index."""
+        rd, rn = w & 31, (w >> 5) & 31
+        if conditional_branch(w) or w == 0xd503201f or w & 0x3fe00410 == 0x3a400000:
+            return True
+        if w & 0xfc000000 == 0x94000000 or w & 0xfffffc1f == 0xd63f0000:
+            return 19 <= reg <= 28
+        if w & 0x3b000000 == 0x39000000:
+            return bool(w & (1 << 26)) or not w & 0xc00000 or rd != reg
+        if w & 0x3a000000 == 0x28000000:
+            if w & (1 << 23) and rn == reg:
+                return False
+            return bool(w & (1 << 26)) or not w & (1 << 22) or reg not in (rd, (w >> 10) & 31)
+        if w & 0x3b200000 == 0x38000000:
+            if w & (1 << 10) and rn == reg:
+                return False
+            return bool(w & (1 << 26)) or not w & 0xc00000 or rd != reg
+        if w & 0x3b200c00 == 0x38200800:
+            return bool(w & (1 << 26)) or not w & 0xc00000 or rd != reg
+        if w & 0x9ff80c00 == 0x0f000400:
+            return True
+        return rd != reg and (w & 0x1f000000 in (0x0a000000, 0x0b000000, 0x10000000,
+                0x11000000, 0x12000000, 0x13000000, 0x1b000000) or w & 0x3fe00800 == 0x1a800000)
+
+    def reaching_table(blob, address, end, base, sources, literals):
+        # Prove all entry paths initialize the same table. At a back edge the
+        # dispatch itself preserves the base. A cycle alone proves nothing.
+        pending, seen, values, roots = [end - 12], set(), set(), set()
+        while pending:
+            cur = pending.pop()
+            if cur in seen:
+                continue
+            if cur < 4 or len(seen) >= 1024:
+                return None
+            seen.add(cur)
+            explicit = sources.get(cur, ())
+            if transfer_sources.get(address + cur, set()) != {address + i for i in explicit}:
+                return None
+            pending.extend(explicit)
+            loc = cur - 4
+            if any(lo <= address + loc < hi for lo, hi in literals):
+                return None
+            w, = struct.unpack_from("<I", blob, loc)
+            if w & 0xfc000000 == 0x14000000 or w & 0xfffffc1f in (0xd65f0000, 0xd61f0000):
+                if not explicit:
+                    roots.add(cur)
+                continue
+            if w & 0xffc003ff == (0x91000000 | base << 5 | base):
+                if loc < 4 or loc in sources or address + loc in incoming:
+                    return None
+                page, = struct.unpack_from("<I", blob, loc - 4)
+                if (page & 0x9f00001f != 0x90000000 | base
+                        or any(lo <= address + loc - 4 < hi for lo, hi in literals)):
+                    return None
+                values.add(emit.pc_relative_target(page, address + loc - 4)[0] + ((w >> 10) & 4095))
+                continue
+            if not switch_preserves(w, base):
+                return None
+            pending.append(loc)
+        return (values.pop(), roots) if len(values) == 1 else None
+
+    def loop_switch(blob, address, end, sources, literals):
+        cmp, guard, adr, load, add, br = struct.unpack_from("<6I", blob, end - 20)
+        target, base, idx, tmp = (br >> 5) & 31, (load >> 5) & 31, (load >> 16) & 31, load & 31
+        if (len({target, base, idx, tmp, 31}) != 5 or not 19 <= base <= 28
+                or guard & 0xff00001f != 0x54000008 or cmp & 0x7fc003ff != (0x7100001f | idx << 5)
+                or any(i in sources or address + i in incoming for i in range(end - 16, end+4, 4))
+                or any(lo < address + end + 4 and address + end - 20 < hi for lo, hi in literals)):
+            return None
+        compact = load & 0xffe0ffe0 == 0x38606800 | base << 5
+        if (not compact and load & 0xffe0ffe0 != 0xb8a07800 | base << 5
+                or adr != ((0x10000080 if compact else 0x10000000) | target)
+                or add != ((0x8b000800 if compact else 0x8b000000) | tmp << 16 | target << 5 | target)):
+            return None
+        first = end - 20
+        if not cmp & 0x80000000:
+            for pos in range(first - 4, max(-1, first - 68), -4):
+                if pos+4 in sources or address+pos+4 in incoming or any(lo <= address+pos < hi for lo,hi in literals):
+                    return None
+                w, = struct.unpack_from("<I", blob, pos)
+                if w & 0xffc0001f in (0x39400000 | idx, 0x79400000 | idx, 0xb9400000 | idx):
+                    first = pos
+                    break
+                if not switch_preserves(w, idx):
+                    return None
+            else:
+                return None
+        reached = reaching_table(blob, address, end, base, sources, literals)
+        if not reached:
+            return None
+        table, roots = reached
+        n = ((cmp >> 10) & 4095) + 1
+        size = n if compact else 4*n
+        if n > 256 or (not compact and table % 4):
+            return None
+        copies = []
+        for data, segments, va in ((original, source, table), (candidate, destination, table+slide)):
+            if not any(seg["initprot"] in (1, 5) and seg["va"] <= va <= seg["va"] + seg["filesize"] - size
+                       for seg in segments):
+                return None
+            off = prelink.backed_offset(segments, va, size, len(data))
+            copies.append(data[off:off+size])
+        if copies[0] != copies[1] or len(copies[0]) != size:
+            return None
+        if compact:
+            targets = {end + 4 + 4*i for i in copies[0]}
+        else:
+            targets = {end - 12 + i for i in struct.unpack(f"<{n}i", copies[0])}
+        default = emit.pc_relative_target(guard, address+end-16)[0] - address
+        if not roots.issubset(targets) or not all(0 <= t <= len(blob)-4 and t % 4 == 0
+                and not first < t <= end and not table <= address+t < table+size
+                and not any(lo <= address+t < hi for lo,hi in literals) for t in targets | {default}):
+            return None
+        return targets
+
     def branch_sources(blob, address, literals):
         sources = {}
         for pos in range(0, len(blob) - 3, 4):
@@ -793,6 +917,13 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
         for end in range(28, len(blob) - 3, 4):
             br, = struct.unpack_from("<I", blob, end)
             if br & 0xfffffc1f != 0xd61f0000:
+                continue
+            loop_targets = loop_switch(blob, address, end, sources, literals)
+            if loop_targets:
+                switches[end] = loop_targets
+                for target_offset in loop_targets:
+                    sources.setdefault(target_offset, []).append(end)
+                counts["loop_switches"] += 1
                 continue
             page, add, adr, load, combine = struct.unpack_from("<5I", blob, end - 20)
             page_pos, guard_start = end - 20, end - 24
@@ -1403,6 +1534,10 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                         next_word & 0x1f000000 == 0x10000000
                         and next_word & 31 != destination_register
                     )
+                    if (next_word & 0x7fe0ffe0 == 0x2a0003e0
+                            and (next_word >> 16) & 31 == destination_register
+                            and next_word & 31 not in (destination_register, 31)):
+                        split_path = True
                     copies_to_other_register = (
                         next_word & 0x7fe0ffe0 == 0x2a0003e0
                         and next_word & 31 != destination_register
@@ -1800,6 +1935,7 @@ def qualify_prelink(report, audit, slots, verified_encodings, static_fixups):
         "br_identical_leaf_targets": audit["br_stub_identical_leaf"],
         "blr_kernel_abi_pending": audit["blr_kernel_abi_pending"],
         "blr_identical_leaf": audit["blr_identical_leaf"],
+        "loop_switches": audit["loop_switches"],
         "br_tail_chain": audit["br_tail_chain"],
         "br_component_targets": audit["br_stub_component"],
         "br_kernel_targets_abi_pending": audit["br_stub_kernel"],
