@@ -626,3 +626,50 @@ try: fixture_table(bad=True)
 except ValueError: pass
 else: raise AssertionError("corrupted paired slot accepted")
 print("PASS: paired component tables, relocated getter, corrupt slot and writable table rejection")
+
+def dispatch_test(parents,slots):
+    site=dict(call=4,slot_offset=8,component_dispatch_hint=dict(metaclass=16,target=4096))
+    data=dict(c21y_class_names={"16":"Parent","24":"Child","32":"Other"},
+              c21y_object_sites=[site],c21y_parent_candidates=parents)
+    result=audit.dispatch_alternatives(data,{24:(0,slots)}, {})
+    assert "candidate_target" not in site
+    return result
+assert dispatch_test({"24":[16]},{8:(40,4096)})["known_slots_agree"]==1
+assert dispatch_test({"24":[16]},{8:(40,4100)})["possible_override"]==1
+assert dispatch_test({"24":[16]}, {})["missing_subclass_slot"]==1
+assert dispatch_test({"24":[16,32]}, {})["no_descendant_evidence"]==1
+try: dispatch_test({"24":[16],"16":[24]}, {})
+except ValueError: pass
+else: raise AssertionError("cycle accepted")
+print("PASS: candidate review detects overrides, cycles, missing slots and ambiguous parent")
+
+def half_loop_case(middle=0xd503201f,back=0x17fffff9,stock=b'\x00\x00\x01\x00',entry=0xb0000013):
+    # x19 is established before the loop and preserved on the back edge.
+    ops=(entry,0x91000273,middle,0xf100051f,0x540000c8,0x10000089,
+         0x78687a6a,0x8b0a0929,0xd61f0120,back,0xd65f03c0)
+    raw=struct.pack("<11I",*ops)
+    data=raw+b'\x00\x00\x01\x00'
+    code[0].update(filesize=len(raw),size=len(raw))
+    table=dict(name="__DATA_CONST",va=0x2000,filesize=4,size=4,initprot=1)
+    mock=SimpleNamespace(macho=lambda image,at=0:{"segments":code+[table] if at or image is data else source+[table]},
+        backed_offset=lambda segments,va,size,length:len(raw) if va==0x2000 else (va if va<32 else 0),
+        unserialize_xml=lambda data:{"_PrelinkInfoDictionary":[entry_record]})
+    return audit.audit_call_boundaries(data,bytes(len(raw))+stock,report,mock,emit_prelink)
+
+assert half_loop_case()["loop_switches"]==1
+assert half_loop_case(stock=bytes([0,0,1,1]))["indirect_branches_pending"]==1
+assert half_loop_case(back=0x17fffffd)["indirect_branches_pending"]==1
+try: q(dict(r,c21y_dispatch_review=dict(reviewed=1)),a,slots,4,1)
+except ValueError: pass
+else: raise AssertionError("omitted receiver review accepted")
+print("PASS: paired loop halfwords, high-byte mismatch, bypass and missing receiver review")
+
+relocated_switch=switch[:5]+(0x10000029,)+switch[6:-2]+(12,16)
+assert run(relocated_switch)["bounded_switch_sites"]==1
+assert run(relocated_switch[:-1]+(2000,))["indirect_branches_pending"]==1
+# Branching to a full-width compare is safe. Branches bypassing it are not.
+for jump in (0x14000001,0x14000002,0x14000003):
+    outcome=run((jump,0xf100051f)+switch[2:])
+    assert outcome["bounded_switch_sites"]==int(jump==0x14000001),outcome
+assert run((0x14000001,0x7100051f)+switch[2:])["indirect_branches_pending"]==1
+print("PASS: signed table anchors, full-width guard entry and bypass rejection")

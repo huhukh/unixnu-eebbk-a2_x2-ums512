@@ -797,7 +797,13 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                                     <= segment["va"] + min(segment["filesize"], segment["size"]) - 4
                                     for segment in segments):
                                 raise ValueError("ADRP exit target is not executable")
+                        entry_words = []
+                        for data, segs, va in ((original, source, binding["target"]),
+                                               (candidate, destination, binding["new_target"])):
+                            off = prelink.backed_offset(segs, va, 4, len(data))
+                            entry_words.append(struct.unpack_from("<I", data, off)[0])
                         exits[pos, reg] = dict(symbol=next(iter(names)), stub=dest + slide,
+                                               entry_words=entry_words,
                                                site=site, original=binding["target"], target=binding["new_target"])
                         counts["adrp_panic_exit_pending"] += 1
                         rejected[pos, reg] = "panic_wrapper" if nested is not None else "panic_stub"
@@ -919,6 +925,7 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
     saved_paths = {}
     object_sites = []
     classes = {}
+    parents = {}
     stub_cache = {}
 
     def is_constructor(target):
@@ -965,6 +972,10 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
         if original[old:old + len(data) + 1] != data + b"\0":
             return
         classes.setdefault(meta, set()).add(data.decode("ascii"))
+        parent, how = trace_call(block, address + start, len(block), 2, literals, argument=True)
+        # A constructor argument is evidence of a possible subclass only.
+        if parent and parent != meta and parent % 8 == 0 and how in ("computed", "load"):
+            parents.setdefault(meta, set()).add(parent)
 
     def joined_receiver(blob, address, index, literals, sources):
         """Return all slot offsets only if each incoming path independently proves X0."""
@@ -1093,7 +1104,8 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                 or any(i in sources or address + i in incoming for i in range(guard_pos, end+4, 4))
                 or any(lo < address + end + 4 and address + first < hi for lo, hi in literals)):
             return None
-        compact = load & 0xffe0ffe0 == 0x38606800 | base << 5
+        half = load & 0xffe0ffe0 == (0x78607800 | base << 5)
+        compact = half or load & 0xffe0ffe0 == (0x38606800 | base << 5)
         origin = end + 4 if compact else end - 12
         if late is not None and not compact:
             return None
@@ -1125,7 +1137,9 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
             return None
         table, roots = reached
         n = ((cmp >> 10) & 4095) + 1
-        size = n if compact else 4*n
+        size = 2*n if half else n if compact else 4*n
+        if half and table % 2:
+            return None
         if n > 256 or (not compact and table % 4):
             return None
         copies = []
@@ -1138,7 +1152,8 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
         if copies[0] != copies[1] or len(copies[0]) != size:
             return None
         if compact:
-            targets = {origin + 4*i for i in copies[0]}
+            offsets = struct.unpack(f"<{n}H", copies[0]) if half else copies[0]
+            targets = {origin + 4*i for i in offsets}
         else:
             targets = {end - 12 + i for i in struct.unpack(f"<{n}i", copies[0])}
         default = emit.pc_relative_target(guard, address+guard_pos)[0] - address
@@ -1193,7 +1208,7 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
             if (len({target, base, idx, tmp, 31}) != 5
                     or page & 0x9f000000 != 0x90000000
                     or add & 0xffc003ff != (0x91000000 | base << 5 | base)
-                    or (adr & 0x9f00001f != (0x10000000 | target) if compact else adr != (0x10000000 | target))
+                    or adr & 0x9f00001f != (0x10000000 | target)
                     or (not compact and load & 0xffe0ffe0 != (0xb8a07800 | base << 5))
                     or combine != ((0x8b000800 if compact else 0x8b000000) | tmp << 16 | target << 5 | target)):
                 continue
@@ -1201,6 +1216,17 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
             if table % width or (not compact and table < 0):
                 continue
             guard_reg, copied_w = idx, False
+            # A W-register copy before the table ADRP may supply a separate
+            # zero-extended index. Prove no branch can skip the copy.
+            if page_pos == end - 28 and page_pos >= 4:
+                mv, = struct.unpack_from("<I", blob, page_pos-4)
+                cmp_word, = struct.unpack_from("<I", blob, end-20)
+                src = (mv >> 16) & 31
+                if (mv & 0xffe0ffff == 0x2a0003e0 | idx and src not in (31,base,idx)
+                        and cmp_word & 0xffc003ff == 0x7100001f | src << 5
+                        and page_pos not in sources and address + page_pos not in incoming
+                        and not any(lo <= address+page_pos-4 < hi for lo,hi in literals)):
+                    guard_reg, copied_w = src, True
             for pos in range(guard_start, max(7, end - 256), -4):
                 op, = struct.unpack_from("<I", blob, pos)
                 if op & 0xff00001f == 0x54000008:
@@ -1211,6 +1237,8 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                     conditional_guard = cmp & 0xffe0ffff == (0x7a400802 | guard_reg << 5)
                     bound = ((cmp >> 16) & 31) if conditional_guard else ((cmp >> 10) & 4095)
                     zero_extended = copied_w or bool(cmp & (1 << 31))
+                    if not compact and table < end+4 and pos-4 < table + (bound+1)*4:
+                        break
                     if not zero_extended:
                         for loc in range(pos - 8, max(-1, pos - 72), -4):
                             if (loc + 4 in sources or address + loc + 4 in incoming
@@ -1229,11 +1257,15 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                             if regop & 0x1f000000 not in (0x0a000000, 0x0b000000, 0x11000000,
                                                            0x12000000, 0x13000000, 0x1b000000):
                                 break
+                    # An incoming branch to CMP Xidx still executes both the
+                    # full-width guard and the subsequent table construction.
+                    # Never bypass an earlier W extension, table base or alias.
+                    entry = pos if (cmp >> 31 and guard_reg == idx and page_pos > pos
+                                    and not copied_w) else pos-4
                     if (not zero_extended
                             or (not conditional_guard and cmp & 0x7fc003ff != (0x7100001f | guard_reg << 5))
                             or bound > 255 or (not compact and table + 4 * (bound + 1) > len(blob))
-                            or any(address + i in incoming for i in range(pos - 4, end + 4, 4))
-                            or pos - 4 in sources or pos in sources
+                            or any(address + i in incoming or i in sources for i in range(entry, end+4, 4))
                             or any(i in sources for i in range(pos + 4, end + 4, 4))
                             or any(lo < address + end + 4 and address + pos - 8 < hi for lo, hi in literals)):
                         break
@@ -1257,6 +1289,8 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                     if anchor % 4 or not 0 <= anchor <= len(blob) - 4:
                         break
                     targets = {anchor + scale * delta for delta in offsets}
+                    if page_pos == end - 28 and any(page_pos <= t <= end for t in targets | {default}):
+                        break
                     if not all(0 <= t <= len(blob) - 4 and t % 4 == 0
                                and not pos - 4 <= t <= end
                                and not table <= t < table + width * (bound + 1)
@@ -1968,6 +2002,7 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                 counts[key] += 1
     report["c21y_class_names"] = {str(addr): next(iter(names)) for addr, names in classes.items()
                                     if len(names) == 1}
+    report["c21y_parent_candidates"] = {str(k): sorted(v) for k,v in parents.items()}
     report["c21y_indirect_sites"] = indirect_sites
     report["c21y_page_paths"] = page_paths
     report["c21y_object_sites"] = object_sites
@@ -2066,6 +2101,68 @@ def paired_component_tables(candidate, original, report, prelink, emit):
     return tables
 
 
+def dispatch_alternatives(report, tables, exports):
+    """Search reachable subclass overrides without assuming all subclasses are known."""
+    names = {int(k): v for k, v in report.get("c21y_class_names", {}).items()}
+    symbols = {}
+    for addr, group in exports.items():
+        for symbol in group:
+            if symbol.startswith("__ZN") and symbol.endswith("10gMetaClassE"):
+                symbols.setdefault(symbol[4:-len("10gMetaClassE")], set()).add(addr)
+    children = {}
+    for k, parents in report.get("c21y_parent_candidates", {}).items():
+        if len(parents) == 1 and int(k) in names:
+            children.setdefault(parents[0], set()).add(int(k))
+    counts = Counter()
+    seen = set()
+    for site in report["c21y_object_sites"]:
+        hint = site.get("component_dispatch_hint")
+        if hint:
+            root = hint["metaclass"]
+            expected = hint["target"]
+        elif site.get("saved_export_pair"):
+            roots = symbols.get(site["nominal_type"], set())
+            root = next(iter(roots)) if len(roots) == 1 else None
+            expected = site["nominal_target"]
+        else:
+            continue
+        if site["call"] in seen:
+            raise ValueError("Duplicate dispatch candidate")
+        seen.add(site["call"])
+        counts["reviewed"] += 1
+        todo = [root] if root is not None else []
+        visited, alternatives = set(), []
+        missing = 0
+        while todo:
+            node = todo.pop()
+            if node in visited:
+                raise ValueError("Cyclic metaclass ancestry")
+            visited.add(node)
+            todo.extend(children.get(node, ()))
+            if node == root:
+                continue
+            slot = tables.get(node, (None, {}))[1].get(site["slot_offset"])
+            if not slot:
+                missing += 1
+            elif slot[1] != expected:
+                alternatives.append(dict(class_name=names[node], meta=node, original=slot[0], target=slot[1]))
+        if alternatives:
+            reason = "possible_override"
+        elif root is None:
+            reason = "missing_metaclass"
+        elif missing:
+            reason = "missing_subclass_slot"
+        elif len(visited) > 1:
+            reason = "known_slots_agree"
+        else:
+            reason = "no_descendant_evidence"
+        site["dispatch_review"] = dict(reason=reason, root=root, expected=expected,
+                                       descendants=max(0,len(visited)-1), missing=missing,
+                                       overrides=sorted(alternatives, key=lambda item:item["meta"]))
+        counts[reason] += 1
+    return dict(counts)
+
+
 def classify_saved_objects(report, tables):
     """Keep nominal targets distinct from the BLR targets used for ABI qualification."""
     calls = {t["pc"]: t for t in report["c21y_indirect_sites"]
@@ -2079,6 +2176,8 @@ def classify_saved_objects(report, tables):
     seen = set()
     for site in report["c21y_object_sites"]:
         pc = site["call"]
+        for key in ("component_dispatch_hint", "saved_export_pair", "dispatch_review"):
+            site.pop(key, None)
         if pc not in calls:
             continue
         path = calls[pc]["saved_path"]
@@ -2098,19 +2197,23 @@ def classify_saved_objects(report, tables):
             continue
         if site.get("stock_target") and site.get("nominal_target") and set(
                 site.get("target_symbols", ())).intersection(site.get("stock_target_symbols", ())):
+            site["saved_export_pair"] = True
             stats["exported_pairs"] += 1
             continue
         meta = site.get("x1_candidate")
         if site.get("cast_class") and meta in tables and names.get(str(meta)) == site["cast_class"]:
             reason = "cast"
-        elif path["base_register"] == 0 and path["stop"] == "frame_save_x0":
-            # A frame prologue may be inside a function. Report possible owners only.
-            matches = owners.get(path["stop_pc"], set())
+        elif path["base_register"] == 0 and path["stop"] in (
+                "frame_save_x0", "return_boundary", "branch_boundary", "indirect_branch_boundary"):
+            # Check the actual paired method entry. A RET or branch alone
+            # is not evidence of a method boundary or a unique receiver.
+            start = path["stop_pc"] + (0 if path["stop"] == "frame_save_x0" else 4)
+            matches = owners.get(start, set())
             if len(matches) != 1:
                 stats["no_unique_frame_owner"] += 1
                 continue
             meta, = matches
-            reason = "frame"
+            reason = "frame" if path["stop"] == "frame_save_x0" else "entry"
         else:
             stats["no_table"] += 1
             continue
@@ -2317,6 +2420,38 @@ def inspect_object_slots(candidate, original, report, prelink, emit):
             counts["slot_receiver_unproven"] += 1
     tables = paired_component_tables(candidate, original, report, prelink, emit)
     report["saved_vtable_inventory"] = classify_saved_objects(report, tables)
+    review = dispatch_alternatives(report, tables, exports)
+    inventory = report["saved_vtable_inventory"]
+    if review.get("reviewed", 0) != sum(inventory.get(k, 0) for k in (
+            "cast_pairs", "exported_pairs", "frame_pairs", "entry_pairs")):
+        raise ValueError("Missing dispatch review")
+    # Compare all known destinations. This checks a narrow callee property,
+    # not the actual dynamic receiver, so it cannot promote BLR evidence.
+    leaf_cache = {}
+    saved_calls = {t["pc"]:t for t in report["c21y_indirect_sites"] if t.get("source") == "callee_saved_path"}
+    for obj in report["c21y_object_sites"]:
+        decision = obj.get("dispatch_review")
+        if not decision:
+            continue
+        call = saved_calls[obj["call"]]
+        if call["evidence"] != "unknown" or call.get("candidate_target") is not None:
+            raise ValueError("Unresolved receiver promoted to an exact target")
+        hint = obj.get("component_dispatch_hint")
+        before = hint["original_target"] if hint else obj["stock_target"]
+        pairs = {(before,decision["expected"])}
+        pairs.update((item["original"],item["target"]) for item in decision["overrides"])
+        for pair in pairs:
+            if pair not in leaf_cache:
+                leaf_cache[pair] = same_register_leaf(original,candidate,stock["segments"],segments,
+                                                       pair[0],pair[1],prelink)
+        decision["all_known_identical_leaf"] = all(leaf_cache[p] for p in pairs)
+        decision["unproven_crossings"] = sum(not ok for _, ok in call["saved_path"]["dependencies"])
+        if decision["all_known_identical_leaf"]:
+            review["all_known_identical_leaf"] = review.get("all_known_identical_leaf",0) + 1
+        if decision["unproven_crossings"]:
+            review["pending_crossings_sites"] = review.get("pending_crossings_sites",0) + 1
+    report["c21y_dispatch_review"] = review
+    print(f"Dispatch review: {review}")
     print(f"Saved vtable inventory: {report['saved_vtable_inventory']}")
     counts["unique_matched_slots"] = len(compared_slots)
     return dict(counts)
@@ -2352,11 +2487,14 @@ def qualify_prelink(report, audit, slots, verified_encodings, static_fixups):
         raise ValueError("Indirect branch coverage inconsistent")
     graphs = report.get("c21y_page_paths", [])
     exit_counts = Counter()
+    exit_pairs = Counter()
     for graph in graphs:
         for edge in graph["unresolved"]:
             if edge["reason"] in ("panic_stub", "panic_wrapper"):
                 if edge["instruction"] & 0xfc000000 != 0x94000000 or not edge.get("exit"):
                     raise ValueError("Missing ADRP panic call evidence")
+                old_entry, new_entry = edge["exit"]["entry_words"]
+                exit_pairs["same_entry" if old_entry == new_entry else "different_entry"] += 1
                 exit_counts[edge["exit"]["symbol"]] += 1
             if edge["reason"] == "trap":
                 if edge["instruction"] & 0xffe0001f != 0xd4200000:
@@ -2385,6 +2523,13 @@ def qualify_prelink(report, audit, slots, verified_encodings, static_fixups):
     receivers = audit["blr_receiver_slot"] + audit["blr_receiver_unproven"]
     if receivers != len(report.get("c21y_object_sites", [])) or receivers > calls:
         raise ValueError("Incomplete BLR receiver accounting")
+    review = report.get("c21y_dispatch_review", {})
+    inventory = report.get("saved_vtable_inventory", {})
+    if (review.get("reviewed", 0) != sum(review.get(k,0) for k in (
+            "possible_override","missing_metaclass","missing_subclass_slot",
+            "known_slots_agree","no_descendant_evidence"))
+            or inventory.get("sites", 0) != report.get("c21y_saved_audit", {}).get("vtable_paths", 0)):
+        raise ValueError("Missing runtime dispatch evidence")
     saved = report.get("c21y_saved_audit", {})
     if (saved.get("paths", 0) != audit["saved_paths"] or saved.get("edges", 0) != audit["saved_edges"]
             or saved.get("unresolved", 0) != audit["unresolved_blr_callee_saved_path"]
@@ -2455,10 +2600,11 @@ def qualify_prelink(report, audit, slots, verified_encodings, static_fixups):
         flow = relocation = False
     return {
         "candidate_sha256": report["candidate_sha256"],
-        "adrp_exit_counts": dict(exit_counts), "adrp_graph_unmapped": graph_unmapped,
+        "adrp_exit_pairs": dict(exit_pairs), "adrp_exit_counts": dict(exit_counts), "adrp_graph_unmapped": graph_unmapped,
         "adrp_graph_sites": len(graphs), "adrp_graph_blocked": audit["page_graph_blocked_sites"],
         "adrp_graph_consumers": audit["page_graph_consumers"],
         "adrp_graph_reasons": dict(Counter(edge["reason"] for g in graphs for edge in g["unresolved"])),
+        "dispatch_review": report.get("c21y_dispatch_review", {}),
         "saved_vtable_inventory": report.get("saved_vtable_inventory", {}),
         "adrp_call_crossings": call_crossings, "saved_registers": saved,
         "register_dataflow_qualified": flow,
