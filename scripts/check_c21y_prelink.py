@@ -206,8 +206,8 @@ try:q(r,b,slots,4,1)
 except ValueError:pass
 else:raise AssertionError('missing BR')
 print("PASS: stub target, alias, execution, slot bytes, branch counts, ABI veto")
-def compact_case(old=b'\x00\x01', current=b'\x00\x01',prot=1,wide=False,reorder=False,invalid=False):
-    ops=(0x39400908,0x7100051f,0x54000108,0xb000000b,0x9100016b,0x10000089,0x3868696a,0x8b0a0929,0xd61f0120,0xd65f03c0,0xd65f03c0)
+def compact_case(old=b'\x00\x01', current=b'\x00\x01',prot=1,wide=False,reorder=False,invalid=False,anchor=0x10000089,entry_op=0x39400908):
+    ops=(entry_op,0x7100051f,0x54000108,0xb000000b,0x9100016b,anchor,0x3868696a,0x8b0a0929,0xd61f0120,0xd65f03c0,0xd65f03c0)
     if wide:
         ops=(0xd503201f,0xf100051f,0x54000108,0xb000000b,0x9100016b,0x10000089,0x7868796a,0x8b0a0929,0xd61f0120,0xd65f03c0,0xd65f03c0)
         if reorder:
@@ -533,3 +533,42 @@ for targets in ([],[0x1000]*2,[0x1002],[0x100c],[0x1010]):
     except ValueError: pass
     else: raise AssertionError(targets)
 print("PASS: ADRP opcode, register, page, consumer, rejected edge and switch code boundaries")
+
+def saved_case(body=0x52800000, edge=(0x1000,19,"bl"), literals=()):
+    raw=struct.pack("<4I",0x94000002,0xd63f0100,body,0xd65f03c0)
+    record=dict(module="test",pc=0x1004,op="blr",source="callee_saved_path",
+                saved_path=dict(edges=[edge],stop="return_boundary",operations=[("load",8),("load",0)]))
+    return audit.verify_saved_paths([record],[("test",0x1000,raw,literals)],emit_prelink)
+assert saved_case()["leaf_preserved"]==1
+assert saved_case(0x52800013)["pending"]==1
+assert saved_case(0xd63f0100)["pending"]==1
+assert saved_case(literals=[(0x1008,0x100c)])["pending"]==1
+for bad in [(0x1000,18,"bl"),(0x1000,19,"blr"),(0x1004,19,"blr"),(0x1001,20,"bl")]:
+    try: saved_case(edge=bad)
+    except ValueError: pass
+    else: raise AssertionError(bad)
+run((0xaa0003f3,0x94000001,0xf9400268,0xf9400508,0xd63f0100))
+assert report["c21y_indirect_sites"][-1]["saved_path"]["edges"]==[(0x1004,19,"bl")]
+print("PASS: X19 crossing identity, W19 clobber, nested transfer, invalid register and literal veto")
+
+assert compact_case(bytes(2),bytes(2),anchor=0x100000a9,entry_op=0x51400528)["bounded_switch_sites"]==1
+for anchor in (0x100000a9,0x10000069,0x30000089,0x10000088,0x90000089):
+    assert compact_case(anchor=anchor)["indirect_branches_pending"]==1,hex(anchor)
+run((0xa9bf7bfd,0xaa0003f3,0x94000001,0xf9400268,0xf9400508,0xd63f0100))
+assert report["c21y_indirect_sites"][-1]["saved_path"]["stop"]=="frame_save_x0"
+cycle=dict(pc=0x1000,module="test",reg=8,source="callee_saved_path",op="blr",evidence="unknown",
+           saved_path=dict(edges=[(0x1000,19,"blr")],stop="window_limit",operations=[]))
+cycle_code=[("test",0x1000,struct.pack("<I",0xd63f0100),[])]
+result=audit.verify_saved_paths([cycle],cycle_code,emit_prelink)
+assert result["self_cycles"]==result["pending"]==1
+try: audit.verify_saved_paths([dict(cycle,evidence="component")],cycle_code,emit_prelink)
+except ValueError: pass
+else: raise AssertionError("circular ABI witness")
+print("PASS: relocated compact ADR anchor, shifted index, saved live-in and circular BLR rejection")
+
+wrapper=struct.pack("<4I",0xa9bf7bfd,0x910003fd,0x90000000,0x94000001)
+assert audit.frame_first_call(wrapper,0x1000,0,[],emit_prelink)==0x1010
+assert audit.frame_first_call(wrapper,0x1000,0,[(0x1004,0x1008)],emit_prelink) is None
+for bad in (0x14000002,0xd63f0100,0xd65f03c0,0xd4200000):
+    assert audit.frame_first_call(wrapper[:4]+struct.pack("<I",bad)+wrapper[8:],0x1000,0,[],emit_prelink) is None
+print("PASS: frame call trace rejects alternate transfers, traps and inline data")

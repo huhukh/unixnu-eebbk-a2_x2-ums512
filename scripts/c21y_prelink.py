@@ -104,6 +104,120 @@ def verify_graph_sites(graphs, records, code, emit):
     return len(graphs), tables
 
 
+def frame_first_call(blob, address, start, literals, emit):
+    """Return a local frame's first straight-line BL destination, never infer noreturn."""
+    if start < 0 or start % 4 or start + 8 > len(blob):
+        return None
+    first, = struct.unpack_from("<I", blob, start)
+    if first != 0xa9bf7bfd and first & 0xffc003ff != 0xd10003ff:
+        return None
+    for pos in range(start+4, min(start+96, len(blob)-3), 4):
+        if any(lo < address + pos + 4 and address + start < hi for lo, hi in literals):
+            return None
+        w, = struct.unpack_from("<I", blob, pos)
+        if w & 0xfc000000 == 0x94000000:
+            return emit.pc_relative_target(w, address + pos)[0]
+        if (w & 0xffc003e0 in (0xa90003e0, 0xf90003e0)
+                or w & 0x9f000000 == 0x90000000
+                or w & 0xffc00000 == 0x91000000
+                or w & 0xffe00000 == 0x52800000):
+            continue
+        return None
+    return None
+
+
+def verify_saved_paths(records, code, emit):
+    """Verify each crossed call in executable bytes. A fall-through path is not dispatch proof."""
+    by_pc = {r["pc"]: r for r in records}
+    by_module = {}
+    for name, va, data, literals in code:
+        by_module.setdefault(name, []).append((va, data, literals))
+
+    def word(module, pc):
+        if type(pc) is not int or pc % 4:
+            raise ValueError("Misaligned saved-register edge")
+        for va, data, literals in by_module.get(module, ()):
+            if va <= pc <= va + len(data) - 4 and not any(
+                    a < pc + 4 and pc < b for a, b in literals):
+                return struct.unpack_from("<I", data, pc - va)[0]
+        raise ValueError("Saved-register edge outside module code")
+
+    cache = {}
+    def preserves(module, dest):
+        key = module, dest
+        if key in cache:
+            return cache[key]
+        # Only a straight-line body with no SP, memory, nested transfer,
+        # or write to a nonvolatile GPR can discharge a direct crossing.
+        ok = False
+        for at in range(dest, dest+64, 4):
+            try:
+                w = word(module, at)
+            except ValueError:
+                break
+            if w == 0xd65f03c0:
+                ok = True
+                break
+            if w == 0xd503201f:
+                continue
+            if w & 31 > 17:
+                break
+            if (w & 0x7fe0ffe0 == 0x2a0003e0 or
+                    (w & 0x1f800000 == 0x11000000 and (w >> 5) & 31 != 31) or
+                    (w & 0x7f800000 in (0x12800000, 0x52800000, 0x72800000)
+                     and (w >> 31 or not w & (1 << 22)))):
+                continue
+            break
+        cache[key] = ok
+        return ok
+
+    stats = Counter()
+    for site in records:
+        path = site.get("saved_path")
+        if not path:
+            if site.get("source") == "callee_saved_path":
+                raise ValueError("Missing callee-saved trace")
+            continue
+        if site["op"] != "blr" or not path["edges"]:
+            raise ValueError("Invalid saved path owner")
+        module = site["module"]
+        seen, dependencies = set(), []
+        stats["paths"] += 1
+        for pc, reg, op in path["edges"]:
+            if type(reg) is not int or not 19 <= reg <= 28 or pc in seen:
+                raise ValueError(f"Duplicate or invalid saved register crossing {pc:#x} {reg} {site}")
+            if pc == site["pc"]:
+                if op != "blr" or site.get("evidence") != "unknown":
+                    raise ValueError("Circular dispatch evidence")
+                stats["self_cycles"] += 1
+            seen.add(pc)
+            w = word(module, pc)
+            if op == "bl" and w & 0xfc000000 == 0x94000000:
+                target = emit.pc_relative_target(w, pc)[0]
+                proven = preserves(module, target)
+            elif op == "blr" and w & 0xfffffc1f == 0xd63f0000:
+                link = by_pc.get(pc)
+                if not link or link["op"] != "blr" or link["reg"] != (w >> 5) & 31 or link["module"] != module:
+                    raise ValueError("Orphan BLR crossing")
+                target = link.get("candidate_target")
+                # A fall-through target cannot prove the runtime call boundary.
+                proven = False
+            else:
+                raise ValueError("Saved path call opcode mismatch")
+            stats[op] += 1
+            stats["edges"] += 1
+            stats["leaf_preserved" if proven else "pending"] += 1
+            dependencies.append((target, proven))
+        path["dependencies"] = dependencies
+        if site["source"] == "callee_saved_path":
+            stats["unresolved"] += 1
+            stats["stop_" + path["stop"]] += 1
+            ops = path["operations"]
+            if len(ops) >= 2 and ops[0][0] == "load" and tuple(ops[1]) == ("load", 0):
+                stats["vtable_paths"] += 1
+    return dict(stats)
+
+
 def verify_code_and_storage(candidate, original, report, bindings, prelink, emit):
     source = prelink.macho(original)["segments"]
     image = prelink.macho(candidate)
@@ -147,6 +261,8 @@ def verify_code_and_storage(candidate, original, report, bindings, prelink, emit
                         raise ValueError(f"PC-relative target changed for {name} at {pc:#x}")
                     count += 1
     verified_sites = verify_indirect_sites(report["c21y_indirect_sites"], transfers)
+    report["c21y_saved_audit"] = verify_saved_paths(report["c21y_indirect_sites"], checked_code, emit)
+    print(f"Saved register crossings: {report['c21y_saved_audit']}")
     pages, tables = verify_graph_sites(report["c21y_page_paths"], report["c21y_indirect_sites"],
                                        checked_code, emit)
     print(f"Verified ADRP graph locations: {pages}, BR switch destination sets: {tables}")
@@ -655,6 +771,9 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                 # Do not infer a non-returning callee from a symbol alone.
                 # Record verified panic stubs separately for control-flow review.
                 dest = emit.pc_relative_target(w, address + pos)[0]
+                nested = frame_first_call(blob, address, dest - address, literals, emit)
+                if nested is not None:
+                    dest = nested
                 relative = dest - address
                 if 0 <= relative <= len(blob) - 12 and verify_br_stub(
                         blob, relative + 8, dest + 8, slide, incoming, literals,
@@ -668,7 +787,7 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                         new_names.get(binding["new_target"], ()))
                     if symbols.intersection({"_panic", "___stack_chk_fail"}):
                         counts["adrp_panic_exit_pending"] += 1
-                        rejected[pos, reg] = "panic_stub"
+                        rejected[pos, reg] = "panic_wrapper" if nested is not None else "panic_stub"
                         continue
             if (w & 0xfc000000 == 0x94000000 or (w & 0xfffffc1f == 0xd63f0000 and rn != reg)) and 19 <= reg <= 28:
                 # Dependency only. A separate ABI veto applies to the candidate.
@@ -783,6 +902,7 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
         return not rejected, uses
 
     indirect_sites = []
+    saved_paths = {}
     object_sites = []
     classes = {}
     stub_cache = {}
@@ -1056,7 +1176,7 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
             if (len({target, base, idx, tmp, 31}) != 5
                     or page & 0x9f000000 != 0x90000000
                     or add & 0xffc003ff != (0x91000000 | base << 5 | base)
-                    or adr != ((0x10000080 if compact else 0x10000000) | target)
+                    or (adr & 0x9f00001f != (0x10000000 | target) if compact else adr != (0x10000000 | target))
                     or (not compact and load & 0xffe0ffe0 != (0xb8a07800 | base << 5))
                     or combine != ((0x8b000800 if compact else 0x8b000000) | tmp << 16 | target << 5 | target)):
                 continue
@@ -1078,7 +1198,7 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                             regop, = struct.unpack_from("<I", blob, loc)
                             if regop & 31 == guard_reg:
                                 zero_extended = (regop & 0xffc00000 in (
-                                    0x39400000, 0xb9400000, 0x79400000, 0x51000000, 0x11000000)
+                                    0x39400000, 0xb9400000, 0x79400000, 0x51000000, 0x51400000, 0x11000000, 0x11400000)
                                     or regop & 0xffe0ffe0 == 0x2a0003e0
                                     or regop & 0xff200000 in (0x0b000000, 0x4b000000)
                                     or regop & 0xff800000 == 0x12000000)
@@ -1111,7 +1231,10 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                         offsets = struct.unpack(f"<{bound+1}H", raw) if half else raw
                     else:
                         offsets = struct.unpack_from(f"<{bound+1}i", blob, table)
-                    anchor = end + 4 if compact else end - 12
+                    # The ADR may point to any local case, not just BR+4.
+                    anchor = emit.pc_relative_target(adr, address + end - 12)[0] - address
+                    if anchor % 4 or not 0 <= anchor <= len(blob) - 4:
+                        break
                     targets = {anchor + scale * delta for delta in offsets}
                     if not all(0 <= t <= len(blob) - 4 and t % 4 == 0
                                and not pos - 4 <= t <= end
@@ -1128,6 +1251,8 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                     if guard_reg == 31:
                         break
                     copied_w = True
+                    continue
+                if op & 0x7f800000 == 0x52800000 and op & 31 != guard_reg:
                     continue
                 if independent_memory(op, guard_reg) or independent_vector_memory(op, guard_reg):
                     continue
@@ -1202,6 +1327,7 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
             budget = [512, {}]
         origin = None
         crossed_calls = 0
+        crossings = []
         direct_source = None
         stack_offset = spill
         stop = "window_limit"
@@ -1331,6 +1457,8 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                 # AAPCS64 x19-x28 are callee-saved. Follow them only
                 # for provenance, never as proof of a loaded target.
                 if 19 <= register <= 28:
+                    if not argument:
+                        crossings.append((pc, register, "bl" if direct else "blr"))
                     crossed_calls += 1
                     continue
                 stop_pc = pc
@@ -1381,6 +1509,12 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                 register = rn
             elif rd == register and insn & 0xffe0ffe0 == 0xaa0003e0:
                 register = (insn >> 16) & 31
+            elif not argument and crossed_calls and (
+                    insn & 0xffe00c00 == 0x3c800000
+                    or insn & 0xffc00000 in (0x3d800000, 0xfd000000)
+                    or (insn & 0xfffffc00 in (0x5ac00800, 0xdac00000) and rd != register)
+                    or (insn & 0xffc00000 == 0xb9800000 and rd != register)):
+                continue
             # A base register used by a non-writeback load survives
             # unless it is also a destination (including W aliases).
             elif rd != register and insn & 0x3fc00000 == 0x39400000:
@@ -1407,6 +1541,12 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                 stop_pc = pc
                 if insn & 0xfffffc1f == 0xd65f0000:
                     stop = "return_boundary"
+                elif insn & 0xfffffc1f == 0xd61f0000:
+                    stop = "indirect_branch_boundary"
+                elif insn & 0xffc003e0 == 0xa98003e0 and insn & (1 << 21):
+                    # A negative pre-indexed STP on SP can start a frame.
+                    # Do not infer the runtime type of a live-in parameter.
+                    stop = "frame_save_x0" if register == 0 else "frame_save_other"
                 elif insn & 0xfc000000 == 0x14000000:
                     stop = "branch_boundary"
                 else:
@@ -1419,6 +1559,13 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                 stop_pc = pc
                 stop = "stack_or_zero"
                 break
+        if crossings:
+            call_pc = address + index + slide
+            if call_pc in saved_paths:
+                raise ValueError("Duplicate BLR path")
+            saved_paths[call_pc] = dict(edges=crossings, base_register=register,
+                stop=stop if origin is None else "static_origin", origin=origin,
+                stop_pc=stop_pc, operations=operations, producer=direct_source)
         if not argument and len(operations) >= 2 and operations[0][0] == "load" and operations[1] == ("load", 0):
             x1 = x1_kind = None
             if direct_source is not None:
@@ -1556,6 +1703,11 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                     counts["blr_receiver_slot" if site["receiver_x0_verified"] else "blr_receiver_unproven"] += 1
                 transfer = dict(pc=pc + slide, module=name, op="blr", reg=(word >> 5) & 31,
                                 evidence="unknown", source=kind, candidate_target=target)
+                path = saved_paths.get(pc + slide)
+                if path:
+                    transfer["saved_path"] = path
+                    counts["saved_paths"] += 1
+                    counts["saved_edges"] += len(path["edges"])
                 indirect_sites.append(transfer)
                 if target is None:
                     counts[f"unresolved_blr_{kind}"] += 1
@@ -1966,6 +2118,11 @@ def inspect_object_slots(candidate, original, report, prelink, emit):
                 for seg in stock["segments"]):
             counts["stock_target_invalid"] += 1
             continue
+        if site.get("crossed_calls") and site.get("receiver_x0_verified") and not site.get("receiver_path_dependent"):
+            counts["saved_nominal_pairs"] += 1
+            if same_register_leaf(original, candidate, stock["segments"], image["segments"],
+                                  stock_target, pointer[0], prelink):
+                counts["saved_nominal_identical_leaf"] += 1
         compared_slots.add((original_slot, slot))
         counts["matching_slot_symbol"] += 1
         if site.get("receiver_path_dependent"):
@@ -2028,6 +2185,11 @@ def qualify_prelink(report, audit, slots, verified_encodings, static_fixups):
     receivers = audit["blr_receiver_slot"] + audit["blr_receiver_unproven"]
     if receivers != len(report.get("c21y_object_sites", [])) or receivers > calls:
         raise ValueError("Incomplete BLR receiver accounting")
+    saved = report.get("c21y_saved_audit", {})
+    if (saved.get("paths", 0) != audit["saved_paths"] or saved.get("edges", 0) != audit["saved_edges"]
+            or saved.get("unresolved", 0) != audit["unresolved_blr_callee_saved_path"]
+            or saved.get("pending", 0) + saved.get("leaf_preserved", 0) != audit["saved_edges"]):
+        raise ValueError("Saved path coverage mismatch")
     pairs = audit["indirect_unchanged_pair"]
     records = report.get("c21y_indirect_sites", ())
     call_pcs = {s["pc"] for s in records if s["op"] == "blr"}
@@ -2081,7 +2243,7 @@ def qualify_prelink(report, audit, slots, verified_encodings, static_fixups):
         raise ValueError("Inconsistent indirect ABI evidence")
     # Original caller and callee code must both survive at the same relative
     # address. A vtable symbol or an executable target alone cannot prove ABI.
-    abi = (pairs == tracked == calls and not unresolved_slots
+    abi = (pairs == tracked == calls and not unresolved_slots and not saved.get("pending", 0)
            and audit["direct_call_outside_known_code"] == audit["indirect_branches_pending"] == 0
            and audit["br_stub_kernel"] == 0  # Matching exports alone do not prove kernel ABI.
            and audit["blr_receiver_unproven"] == audit["receiver_join_mixed"] == 0
@@ -2089,7 +2251,7 @@ def qualify_prelink(report, audit, slots, verified_encodings, static_fixups):
            == slots.get("nominal_type", 0) > 0
            and slots.get("safe_metacast", 0) > 0)
     call_crossings = audit["adrp_callee_saved_crossings"] + audit["split_callee_saved_crossings"]
-    if call_crossings and not abi:
+    if (call_crossings or saved.get("pending", 0)) and not abi:
         flow = relocation = False
     return {
         "candidate_sha256": report["candidate_sha256"],
@@ -2097,7 +2259,7 @@ def qualify_prelink(report, audit, slots, verified_encodings, static_fixups):
         "adrp_graph_sites": len(graphs), "adrp_graph_blocked": audit["page_graph_blocked_sites"],
         "adrp_graph_consumers": audit["page_graph_consumers"],
         "adrp_graph_reasons": dict(Counter(edge["reason"] for g in graphs for edge in g["unresolved"])),
-        "adrp_call_crossings": call_crossings,
+        "adrp_call_crossings": call_crossings, "saved_registers": saved,
         "register_dataflow_qualified": flow,
         "adrp_split_paths_closed": audit["adrp_alternate_edge_closed"],
         "adrp_panic_exit_pending": audit["adrp_panic_exit_pending"],
