@@ -731,6 +731,7 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
         if not work or reg == 31:
             return False, uses
         rejected = {}
+        exits = {}
         while work:
             pos, reg = work.pop()
             if (pos, reg) in seen:
@@ -786,6 +787,18 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                     symbols = set(old_names.get(binding["target"], ())).intersection(
                         new_names.get(binding["new_target"], ()))
                     if symbols.intersection({"_panic", "___stack_chk_fail"}):
+                        # Both stub destinations must be executable exports with
+                        # the same identity. This still does not establish noreturn.
+                        names = symbols.intersection({"_panic", "___stack_chk_fail"})
+                        if len(names) != 1:
+                            raise ValueError("Ambiguous ADRP exit symbol")
+                        for segments, va in ((source, binding["target"]), (destination, binding["new_target"])):
+                            if va % 4 or not any(segment["initprot"] == 5 and segment["va"] <= va
+                                    <= segment["va"] + min(segment["filesize"], segment["size"]) - 4
+                                    for segment in segments):
+                                raise ValueError("ADRP exit target is not executable")
+                        exits[pos, reg] = dict(symbol=next(iter(names)), stub=dest + slide,
+                                               site=site, original=binding["target"], target=binding["new_target"])
                         counts["adrp_panic_exit_pending"] += 1
                         rejected[pos, reg] = "panic_wrapper" if nested is not None else "panic_stub"
                         continue
@@ -891,6 +904,7 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
             "adrp": address + edges[0] - 4 + slide, "page": page, "register": initial,
             "uses": [address + t + slide for t in sorted(uses)],
             "unresolved": [{"pc": address + t + slide, "register": alias, "reason": reason,
+                            "exit": exits.get((t, alias)),
                             "instruction": struct.unpack_from("<I", blob, t)[0]
                             if 0 <= t <= len(blob) - 4 else None}
                            for (t, alias), reason in sorted(rejected.items())],
@@ -1081,14 +1095,17 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
             return None
         compact = load & 0xffe0ffe0 == 0x38606800 | base << 5
         origin = end + 4 if compact else end - 12
-        if late is not None:
-            if not compact or adr & 0x9f00001f != (0x10000000 | target):
+        if late is not None and not compact:
+            return None
+        if compact:
+            if adr & 0x9f00001f != (0x10000000 | target):
                 return None
-            origin = emit.pc_relative_target(adr, address + end - 16)[0] - address
+            adr_pos = end - (16 if late is not None else 12)
+            origin = emit.pc_relative_target(adr, address + adr_pos)[0] - address
             if origin % 4 or not 0 <= origin < len(blob):
                 return None
         if (not compact and load & 0xffe0ffe0 != 0xb8a07800 | base << 5
-                or (late is None and adr != ((0x10000080 if compact else 0x10000000) | target))
+                or (not compact and adr != (0x10000000 | target))
                 or add != ((0x8b000800 if compact else 0x8b000000) | tmp << 16 | target << 5 | target)):
             return None
         if not masked and not cmp & 0x80000000:
@@ -1188,7 +1205,11 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                 op, = struct.unpack_from("<I", blob, pos)
                 if op & 0xff00001f == 0x54000008:
                     byte, cmp = struct.unpack_from("<II", blob, pos - 8)
-                    bound = (cmp >> 10) & 4095
+                    # CCMP Wn,#imm5,#2,EQ followed by B.HI goes to default
+                    # when EQ is false (C=1, Z=0). Only the real comparison
+                    # can fall through. Other fallback flags are not equivalent.
+                    conditional_guard = cmp & 0xffe0ffff == (0x7a400802 | guard_reg << 5)
+                    bound = ((cmp >> 16) & 31) if conditional_guard else ((cmp >> 10) & 4095)
                     zero_extended = copied_w or bool(cmp & (1 << 31))
                     if not zero_extended:
                         for loc in range(pos - 8, max(-1, pos - 72), -4):
@@ -1209,7 +1230,7 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                                                            0x12000000, 0x13000000, 0x1b000000):
                                 break
                     if (not zero_extended
-                            or cmp & 0x7fc003ff != (0x7100001f | guard_reg << 5)
+                            or (not conditional_guard and cmp & 0x7fc003ff != (0x7100001f | guard_reg << 5))
                             or bound > 255 or (not compact and table + 4 * (bound + 1) > len(blob))
                             or any(address + i in incoming for i in range(pos - 4, end + 4, 4))
                             or pos - 4 in sources or pos in sources
@@ -1953,6 +1974,163 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
     return counts
 
 
+def paired_component_tables(candidate, original, report, prelink, emit):
+    """Recover contiguous read-only component slots from paired getMetaClass leaves."""
+    new = prelink.macho(candidate)
+    old = prelink.macho(original)
+    slide = report["slide"]
+    names = {int(k): v for k, v in report.get("c21y_class_names", {}).items()}
+    if not names:
+        return {}
+    bindings = {b["new_site"]: b for b in report["bindings"]}
+    if len(bindings) != len(report["bindings"]):
+        raise ValueError("Duplicate component binding")
+    images = [(original, old, prelink.exports(original, old)), (candidate, new, prelink.exports(candidate, new))]
+
+    def read(which, addr, size, code=False):
+        data, image, _ = images[which]
+        if addr % (4 if code else 8) or not any(
+                seg["initprot"] == (5 if code else 1) and seg["va"] <= addr
+                and addr + size <= seg["va"] + min(seg["filesize"], seg["size"])
+                for seg in image["segments"]):
+            return None
+        pos = prelink.backed_offset(image["segments"], addr, size, len(data))
+        return data[pos:pos+size]
+
+    # Derive the index from both OSObject tables. Reject absent or ambiguous exports.
+    indices = []
+    for which, (_, _, symbols) in enumerate(images):
+        bases = [a for a, syms in symbols.items() if "__ZTV8OSObject" in syms]
+        if len(bases) != 1 or read(which, bases[0], 16) != bytes(16):
+            return {}
+        raw = read(which, bases[0]+16, 15*8)
+        if not raw:
+            return {}
+        matches = [i for i, addr in enumerate(struct.unpack("<15Q", raw))
+                   if "__ZNK8OSObject12getMetaClassEv" in symbols.get(addr, ())]
+        if len(matches) != 1:
+            return {}
+        indices.append(matches[0])
+    if indices[0] != indices[1]:
+        raise ValueError("OSObject getMetaClass slot moved")
+
+    tables = {}
+    duplicate_meta = set()
+    for entry in bindings.values():
+        if entry["kind"] != "component":
+            continue
+        addr = entry["new_target"]
+        body = read(1, addr, 12, True)
+        if not body:
+            continue
+        page, add, ret = struct.unpack("<III", body)
+        if page & 0x9f00001f != 0x90000000 or add & 0xffc003ff != 0x91000000 or ret != 0xd65f03c0:
+            continue
+        meta = emit.pc_relative_target(page, addr)[0] + ((add >> 10) & 4095)
+        if meta not in names:
+            continue
+        prior = entry["target"]
+        if prior + slide != addr or read(0, prior, 12, True) != body:
+            raise ValueError("Changed getMetaClass leaf")
+        if emit.pc_relative_target(page, prior)[0] + ((add >> 10) & 4095) + slide != meta:
+            raise ValueError("Changed metaclass address")
+        base = entry["new_site"] - 8*indices[0]
+        if (read(1, base-16, 16) != bytes(16) or read(0, base-slide-16, 16) != bytes(16)):
+            continue
+        slots = {}
+        for delta in range(0, 8192, 8):
+            b = bindings.get(base+delta)
+            if not b or b["module"] != entry["module"]:
+                break
+            if b["site"] + slide != base + delta:
+                raise ValueError("Mismatched original vtable address")
+            before, after = b["target"], b["new_target"]
+            if not read(0, before, 4, True) or not read(1, after, 4, True):
+                break
+            if (read(0, b["site"], 8) != struct.pack("<Q", before)
+                    or read(1, b["new_site"], 8) != struct.pack("<Q", after)):
+                raise ValueError("Vtable slot differs from paired binding")
+            if b["kind"] == "component":
+                if before + slide != after or read(0, before, 4, True) != read(1, after, 4, True):
+                    raise ValueError("Component slot destination changed")
+            elif b["kind"] != "kernel" or not set(images[0][2].get(before, ())).intersection(
+                    images[1][2].get(after, ())):
+                break
+            slots[delta] = (before, after)
+        if 8*indices[0] in slots:
+            if meta in tables:
+                duplicate_meta.add(meta)
+            tables[meta] = (base, slots)
+    for meta in duplicate_meta:
+        tables.pop(meta)
+    return tables
+
+
+def classify_saved_objects(report, tables):
+    """Keep nominal targets distinct from the BLR targets used for ABI qualification."""
+    calls = {t["pc"]: t for t in report["c21y_indirect_sites"]
+             if t.get("source") == "callee_saved_path"}
+    stats = Counter()
+    owners = {}
+    names = report.get("c21y_class_names", {})
+    for meta, (_, slots) in tables.items():
+        for _, target in slots.values():
+            owners.setdefault(target, set()).add(meta)
+    seen = set()
+    for site in report["c21y_object_sites"]:
+        pc = site["call"]
+        if pc not in calls:
+            continue
+        path = calls[pc]["saved_path"]
+        ops = path["operations"]
+        delta = site["slot_offset"]
+        if (pc in seen or len(ops) < 2 or tuple(ops[0]) != ("load", delta)
+                or tuple(ops[1]) != ("load", 0) or site["base_register"] != path["base_register"]
+                or site["crossed_calls"] != len(path["edges"])):
+            raise ValueError("Inconsistent saved vtable path")
+        seen.add(pc)
+        stats["sites"] += 1
+        if not site.get("receiver_x0_verified") or site.get("receiver_path_dependent"):
+            stats["ambiguous_receiver"] += 1
+            continue
+        if site["base_operations"]:
+            stats["derived_object"] += 1
+            continue
+        if site.get("stock_target") and site.get("nominal_target") and set(
+                site.get("target_symbols", ())).intersection(site.get("stock_target_symbols", ())):
+            stats["exported_pairs"] += 1
+            continue
+        meta = site.get("x1_candidate")
+        if site.get("cast_class") and meta in tables and names.get(str(meta)) == site["cast_class"]:
+            reason = "cast"
+        elif path["base_register"] == 0 and path["stop"] == "frame_save_x0":
+            # A frame prologue may be inside a function. Report possible owners only.
+            matches = owners.get(path["stop_pc"], set())
+            if len(matches) != 1:
+                stats["no_unique_frame_owner"] += 1
+                continue
+            meta, = matches
+            reason = "frame"
+        else:
+            stats["no_table"] += 1
+            continue
+        base, slots = tables[meta]
+        if delta not in slots:
+            stats["outside_verified_prefix"] += 1
+            continue
+        prior, target = slots[delta]
+        site["component_dispatch_hint"] = dict(origin=reason, class_name=names[str(meta)],
+                metaclass=meta, address_point=base, slot=base+delta, original_target=prior, target=target)
+        stats[reason + "_pairs"] += 1
+    if (stats["sites"] != report["c21y_saved_audit"].get("vtable_paths", 0)
+            or sum(count for kind, count in stats.items() if kind != "sites") != stats["sites"]):
+        raise ValueError("Incomplete callee-saved vtable inventory")
+    stats["tables"] = len(tables)
+    return dict(stats)
+
+
+
+
 def inspect_object_slots(candidate, original, report, prelink, emit):
     """Record nominal dispatch candidates without assuming an exact runtime type."""
     from bisect import bisect_right
@@ -1982,6 +2160,12 @@ def inspect_object_slots(candidate, original, report, prelink, emit):
         "__ZN8OSSymbol11withCStringEPKc": "8OSSymbol",
         "__ZN8OSString11withCStringEPKc": "8OSString",
         "__ZN6OSData9withBytesEPKvj": "6OSData",
+        "__ZN6OSData15withBytesNoCopyEPvj": "6OSData",
+        "__ZN5OSSet12withCapacityEj": "5OSSet",
+        "__ZN24IOBufferMemoryDescriptor12withCapacityEmjb": "24IOBufferMemoryDescriptor",
+        "__ZN24IOBufferMemoryDescriptor11withOptionsEjmm": "24IOBufferMemoryDescriptor",
+        "__ZN18IOMemoryDescriptor16withAddressRangeEyyjP4task": "18IOMemoryDescriptor",
+        "__ZN12OSSerializer9forTargetEPvPFbS0_S0_P11OSSerializeES0_": "12OSSerializer",
     }
     compared_slots = set()
     cast = "__ZN15OSMetaClassBase12safeMetaCastEPKS_PK11OSMetaClass"
@@ -2131,6 +2315,9 @@ def inspect_object_slots(candidate, original, report, prelink, emit):
             counts["matching_slot_with_receiver"] += 1
         else:
             counts["slot_receiver_unproven"] += 1
+    tables = paired_component_tables(candidate, original, report, prelink, emit)
+    report["saved_vtable_inventory"] = classify_saved_objects(report, tables)
+    print(f"Saved vtable inventory: {report['saved_vtable_inventory']}")
     counts["unique_matched_slots"] = len(compared_slots)
     return dict(counts)
 
@@ -2164,6 +2351,19 @@ def qualify_prelink(report, audit, slots, verified_encodings, static_fixups):
             "bounded_switch_sites", "br_stub_component", "br_stub_kernel", "br_stub_identical_leaf", "indirect_branches_pending")):
         raise ValueError("Indirect branch coverage inconsistent")
     graphs = report.get("c21y_page_paths", [])
+    exit_counts = Counter()
+    for graph in graphs:
+        for edge in graph["unresolved"]:
+            if edge["reason"] in ("panic_stub", "panic_wrapper"):
+                if edge["instruction"] & 0xfc000000 != 0x94000000 or not edge.get("exit"):
+                    raise ValueError("Missing ADRP panic call evidence")
+                exit_counts[edge["exit"]["symbol"]] += 1
+            if edge["reason"] == "trap":
+                if edge["instruction"] & 0xffe0001f != 0xd4200000:
+                    raise ValueError("ADRP trap opcode mismatch")
+                exit_counts[f'brk_{(edge["instruction"] >> 5) & 65535:#x}'] += 1
+    if exit_counts["_panic"] + exit_counts["___stack_chk_fail"] != audit["adrp_panic_exit_pending"]:
+        raise ValueError("Incomplete panic exit inventory")
     graph_unmapped = sum(e["reason"] in ("unmapped_operand", "unmapped_atomic")
                          for g in graphs for e in g["unresolved"])
     if (len({g["adrp"] for g in graphs}) != len(graphs)
@@ -2255,10 +2455,11 @@ def qualify_prelink(report, audit, slots, verified_encodings, static_fixups):
         flow = relocation = False
     return {
         "candidate_sha256": report["candidate_sha256"],
-        "adrp_graph_unmapped": graph_unmapped,
+        "adrp_exit_counts": dict(exit_counts), "adrp_graph_unmapped": graph_unmapped,
         "adrp_graph_sites": len(graphs), "adrp_graph_blocked": audit["page_graph_blocked_sites"],
         "adrp_graph_consumers": audit["page_graph_consumers"],
         "adrp_graph_reasons": dict(Counter(edge["reason"] for g in graphs for edge in g["unresolved"])),
+        "saved_vtable_inventory": report.get("saved_vtable_inventory", {}),
         "adrp_call_crossings": call_crossings, "saved_registers": saved,
         "register_dataflow_qualified": flow,
         "adrp_split_paths_closed": audit["adrp_alternate_edge_closed"],

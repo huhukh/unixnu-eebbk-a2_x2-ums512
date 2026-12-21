@@ -206,8 +206,8 @@ try:q(r,b,slots,4,1)
 except ValueError:pass
 else:raise AssertionError('missing BR')
 print("PASS: stub target, alias, execution, slot bytes, branch counts, ABI veto")
-def compact_case(old=b'\x00\x01', current=b'\x00\x01',prot=1,wide=False,reorder=False,invalid=False,anchor=0x10000089,entry_op=0x39400908):
-    ops=(entry_op,0x7100051f,0x54000108,0xb000000b,0x9100016b,anchor,0x3868696a,0x8b0a0929,0xd61f0120,0xd65f03c0,0xd65f03c0)
+def compact_case(old=b'\x00\x01', current=b'\x00\x01',prot=1,wide=False,reorder=False,invalid=False,anchor=0x10000089,entry_op=0x39400908,guard_op=0x7100051f):
+    ops=(entry_op,guard_op,0x54000108,0xb000000b,0x9100016b,anchor,0x3868696a,0x8b0a0929,0xd61f0120,0xd65f03c0,0xd65f03c0)
     if wide:
         ops=(0xd503201f,0xf100051f,0x54000108,0xb000000b,0x9100016b,0x10000089,0x7868796a,0x8b0a0929,0xd61f0120,0xd65f03c0,0xd65f03c0)
         if reorder:
@@ -572,3 +572,57 @@ assert audit.frame_first_call(wrapper,0x1000,0,[(0x1004,0x1008)],emit_prelink) i
 for bad in (0x14000002,0xd63f0100,0xd65f03c0,0xd4200000):
     assert audit.frame_first_call(wrapper[:4]+struct.pack("<I",bad)+wrapper[8:],0x1000,0,[],emit_prelink) is None
 print("PASS: frame call trace rejects alternate transfers, traps and inline data")
+
+sv=dict(call=4,slot_offset=40,base_register=0,crossed_calls=1,receiver_x0_verified=True,base_operations=[],x1_candidate=16,cast_class="Test")
+path=dict(operations=[("load",40),("load",0)],base_register=0,edges=[(8,19,"bl")],stop="direct_result_x0")
+transfer=dict(pc=4,source="callee_saved_path",saved_path=path,candidate_target=None)
+def classify(site,table={16:(4096,{40:(80,88)})}):
+    return audit.classify_saved_objects(dict(c21y_indirect_sites=[transfer],c21y_object_sites=[site],
+        c21y_class_names={"16":"Test"},c21y_saved_audit=dict(vtable_paths=1)),table)
+assert classify(sv.copy())["cast_pairs"]==1 and transfer["candidate_target"] is None
+assert classify(dict(sv,receiver_path_dependent=True))["ambiguous_receiver"]==1
+assert classify(dict(sv,cast_class="Other"))["no_table"]==1
+assert classify(sv.copy(),{16:(4096,{})})["outside_verified_prefix"]==1
+try: classify(dict(sv,slot_offset=48))
+except ValueError: pass
+else: raise AssertionError("wrong slot accepted")
+print("PASS: paired vtable hints, receiver ambiguity, class identity, prefix and stale slot veto")
+
+assert compact_case(guard_op=0x7a410902)["bounded_switch_sites"]==1
+for bad in (0x7a410900,0x7a410906,0x7a410922,0x7a410102):
+    assert compact_case(guard_op=bad)["indirect_branches_pending"]==1,hex(bad)
+assert compact_case(guard_op=0x7a410902,entry_op=0xd503201f)["indirect_branches_pending"]==1
+print("PASS: CCMP requires forced default on false condition and a zero-extended index")
+
+# Minimal paired tables with independently addressed old and new method bodies.
+def fixture_table(bad=False, stale=False, writable=False):
+    images=[]
+    rows=[]
+    for offset in (0,0x4000):
+        raw=bytearray(0x3000)
+        struct.pack_into("<Q",raw,16+56,0x2000+offset)
+        for i in range(8):
+            address=0x2100+offset+16*i
+            struct.pack_into("<Q",raw,0x100+8*i,address)
+            if not offset:
+                rows.append(dict(kind="component",target=address,new_target=address+0x4000,
+                    site=0x100+8*i,new_site=0x4100+8*i,module="m"))
+        struct.pack_into("<III",raw,0x2170,0x90000000,0x91080000,0xd65f03c0)
+        if offset and bad: raw[0x100]=1
+        if offset and stale: raw[0x2174]=1
+        images.append(bytes(raw))
+    old,new=images
+    mock=SimpleNamespace(macho=lambda d:dict(segments=[
+        dict(va=0 if d is old else 0x4000,size=4096,filesize=4096,initprot=3 if writable else 1),
+        dict(va=0x2000 if d is old else 0x6000,size=4096,filesize=4096,initprot=5)]),
+        exports=lambda d,m:{m["segments"][0]["va"]:["__ZTV8OSObject"],
+                            m["segments"][1]["va"]:["__ZNK8OSObject12getMetaClassEv"]},
+        backed_offset=lambda segments,va,size,length:va-segments[0]["va"])
+    return audit.paired_component_tables(new,old,dict(slide=0x4000,bindings=rows,
+            c21y_class_names={"25088":"Fixture"}),mock,emit_prelink)
+assert fixture_table()[0x6200][1][56]==(0x2170,0x6170)
+assert not fixture_table(writable=True) and not fixture_table(stale=True)
+try: fixture_table(bad=True)
+except ValueError: pass
+else: raise AssertionError("corrupted paired slot accepted")
+print("PASS: paired component tables, relocated getter, corrupt slot and writable table rejection")
