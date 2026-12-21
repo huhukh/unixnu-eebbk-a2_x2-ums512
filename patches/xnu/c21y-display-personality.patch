@@ -1,0 +1,15 @@
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -111,5 +111,11 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IOProbeScore'    = 1000:32;"
+     "   }"
+ #endif
++    "   ,{"
++    "     'IOClass'         = NativeC21YDisplay;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IOMatchCategory' = C21YDisplay;"
++    "     'IOProbeScore'    = 1000:32;"
++    "   }"
+     ")";

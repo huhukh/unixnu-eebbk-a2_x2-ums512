@@ -1,0 +1,16 @@
+[[component]]
+id = "C21YUI"
+kind = "driver"
+function = "C21Y Skyworth DSI host, CPU and direct scanout, HX83102D contacts and Mali-G52 feature probe and scanout page tables"
+scope = "display"
+hardware = ["UMS512 DPU r4p0", "Skyworth HX83102D", "Mali-G52"]
+os_abi = ["ios-16.5-20F66"]
+board_dependencies = []
+verified_devices = []
+dependencies = []
+source_files = ["C21YUI.cpp", "C21YUI.hpp", "HimaxReport.hpp", "HimaxSPI.hpp", "Skyworth.hpp", "SkyworthBuffers.hpp", "MaliG52.hpp", "Hardware.hpp", "Hardware.inc", "Digitizer.inc", "XnuBridge.hpp", "XnuBridge.inc", "C21YUIService.hpp", "C21YUIService.inc", "BoardSession.hpp", "BoardSession.inc", "HimaxRAM.hpp", "TouchDevice.inc", "ColdScanout.inc", "PanelPlatform.hpp", "UMS512.inc", "HimaxTransport.inc", "ClockPHY.inc", "Compositor20F66.inc", "C21YPlatform.hpp", "C21YPlatform.inc", "DSIHost.inc", "NativeC21YDisplay.hpp", "NativeC21YDisplay.inc", "G52ScanoutVM.hpp", "G52ScanoutVM.inc"]
+runtime_identifiers = ["C21YUI", "C21YUI.cpp", "NativeC21YDisplay"]
+build_stage = "kernel"
+build = ["build-arm-driver.py", "C21YUI"]
+outputs = ["build/c21y-ui/libC21YUI.a"]
+legacy_name = "C21YUI"

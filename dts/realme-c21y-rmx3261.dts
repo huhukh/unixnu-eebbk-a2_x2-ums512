@@ -48,6 +48,8 @@
                 compatible = "himax,hxcommon";
                 reg = <0>;
                 spi-max-frequency = <10000000>;
+                spi-cpol;
+                spi-cpha;
                 touchscreen-size-x = <720>;
                 touchscreen-size-y = <1600>;
                 status = "disabled";
@@ -135,6 +137,11 @@
 
 /* Restrict the common placeholders to the register ranges reported by stock. */
 &dpu {
+    /* Export only this board's DPU to the XNU platform expert. Mapping the
+     * device does not confer DMA ownership or enable the panel or GPU. */
+    compatible = "unixnu,c21y-rmx3261-display", "sprd,sharkl5pro-dpu";
+    unixnu,adt-name = "c21y-display";
+    status = "okay";
     sprd,ip = "dpu-r4p0";
     reg = <0 0x20300000 0 0x1000>;
     interrupt-parent = <&gic>;
@@ -155,6 +162,13 @@
         reg = <0>;
         sprd,dsi-work-mode = <1>;
         sprd,dsi-lane-number = <4>;
+        sprd,dsi-color-format = "rgb888";
+        sprd,phy-bit-clock = <590000>;
+        sprd,phy-escape-clock = <20000>;
+        sprd,width-mm = <68>;
+        sprd,height-mm = <151>;
+        sprd,reset-on-sequence = <1 5>, <0 5>, <1 20>;
+        sprd,reset-off-sequence = <0 5>;
         status = "disabled";
 
         panel-timing {

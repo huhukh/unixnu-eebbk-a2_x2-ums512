@@ -20,3 +20,4 @@
 # Build #142 kernel-bootstrap.log and docs/RESEARCH_LOG.md R20.
 8796-pmap-no-pac-reserved10.patch
 sdhci-block-personality.patch
+c21y-display-personality.patch

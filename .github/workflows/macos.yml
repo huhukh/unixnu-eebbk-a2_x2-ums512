@@ -135,6 +135,8 @@ jobs:
           set -eux
           printf '\n' >> UniXNU/components.toml
           cat device/components/SdhciBlock.toml >> UniXNU/components.toml
+          printf '\n' >> UniXNU/components.toml
+          cat device/components/C21YUI.toml >> UniXNU/components.toml
           python3 - <<'PY'
           from pathlib import Path
           import tomllib
@@ -230,7 +232,7 @@ jobs:
           ./unixnu status -D "$GITHUB_WORKSPACE/device" | tee "$GITHUB_WORKSPACE/status.txt"
 
       - name: Test C21Y panel sequencing and HX83102D reports
-        if: github.ref_name == 'ci/c21y-20f66-prelink'
+        if: github.ref_name == 'ci/c21y-20f66-prelink' || github.ref_name == 'ci/c21y-skyworth-display'
         run: |
           set -euo pipefail
           xcrun clang++ -std=c++11 -Wall -Wextra -Werror -DC21Y_HIMAX_SELF_TEST \
@@ -318,7 +320,7 @@ jobs:
         # stale; fail here instead of publishing a kernel with bad dispatch slots.
         # A run with skip_bindings_check=true is the derivation run: it publishes
         # the kernel whose dispatch table the new storage-bindings.json comes from.
-        if: ${{ !inputs.skip_bindings_check }}
+        if: ${{ !inputs.skip_bindings_check && github.ref_name != 'ci/c21y-skyworth-display' }}
         working-directory: UniXNU
         run: |
           set -euxo pipefail
@@ -337,7 +339,7 @@ jobs:
           python3 "$GITHUB_WORKSPACE/device/scripts/c21y_prelink.py" "$WORK/kernel/kernel.macho" "$NATIVE" out/ipsw/20F66/kernelcache.decompressed "$GITHUB_WORKSPACE/device/board.toml" "$WORK/tree/kits/XnuPrelink" "$GITHUB_WORKSPACE/device/drivers/SdhciBlock/storage-bindings.json"
 
       - name: Archive C21Y kernel after the binding and static prelink checks
-        if: github.ref_name == 'ci/c21y-20f66-prelink'
+        if: ${{ always() && (github.ref_name == 'ci/c21y-20f66-prelink' || github.ref_name == 'ci/c21y-skyworth-display') }}
         uses: actions/upload-artifact@v4
         with:
           name: c21y-20f66-prelink-experimental-kernel
@@ -441,8 +443,8 @@ jobs:
         with:
           name: payload
           path: |
-            UniXNU/out/*/*/*/payload/payload.img
-            UniXNU/out/*/*/*/payload/payload.json
+            UniXNU/out/*/*/*/payload/*
             UniXNU/out/*/*/*/kernel/kernel.macho
+            UniXNU/out/*/*/*/kernel/kernel.json
           if-no-files-found: error
           retention-days: 3

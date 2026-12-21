@@ -10,17 +10,17 @@ kit = "realme-c21y-rmx3261"
 description = "Realme C21Y RMX3261 (S19610AA1, Unisoc T610)"
 
 [components]
-# Force-load libSdhciBlock.a at end of LD_KERNEL_ARCHIVES
+# Force-load libSdhciBlock.a in LD_KERNEL_ARCHIVES
 # so the IOStorageFamily dispatch table contains NativeSdhciBlock.
-# TODO: add mobile display, GPU and trust-cache components when C21Y-specific
-# implementations are verified.  For now these are disabled.
+# C21YUI links platform and display code. The board owner starts the session.
 include = [
   "ArmDTPlatform",
   "ArmCpu",
   "SoftwareAES",
   "XnuPrelink",
   "DarwinBoot",
-  "SdhciBlock"
+  "SdhciBlock",
+  "C21YUI"
 ]
 
 [kernel]
@@ -53,6 +53,7 @@ archives = [
   "component:ArmCpu",
   "component:SoftwareAES",
   "component:SdhciBlock",
+  "component:C21YUI",
   "build-software-aes-bindings.py",
   "build-mockfs-fixture.py",
   "build-libpthread-kernel.py",
@@ -83,13 +84,9 @@ kernel_compression = "none"
 [payload]
 volume = "UNIXNU"
 loader = "firmware"
-# 34 MiB is the smallest FAT32 volume mformat accepts once FAT overhead is
-# subtracted: mformat demands >= 65525 data clusters with 512-byte clusters,
-# and 32 MiB of total sectors yields only ~64476 after the reserved area, the
-# two FATs (~544 sectors each) and the root directory. 30 and 32 both fail
-# with "Too few clusters for 32 bit fat". boot.img (~38.5 MiB) still fits the
-# 64 MiB boot_a/b slot. Room to grow up to ~55 MiB if the payload needs more.
-size_mib = 34
+# 58 MiB holds the prelinked kernel (~54 MiB) plus ADT, trustcache and TOML
+# inside the 64 MiB boot_a slot (boot image ~62 MiB before AVB).
+size_mib = 58
 title = "UniXNU Realme C21Y"
 panic_screen = false
 timeout = 0
