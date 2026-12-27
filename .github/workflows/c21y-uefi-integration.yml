@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     env:
-      DEPS: ${{ runner.temp }}/c21y-uefi-deps
+      DEPS: ${{ github.workspace }}/.c21y-uefi-deps
     steps:
       - uses: actions/checkout@v4
         with:
@@ -62,8 +62,8 @@ jobs:
       - name: Compile C21Y firmware volume with UniXNU and DarwinBoot
         env:
           C21Y_ENV: ${{ github.workspace }}/uefi/env-linux.sh
-          C21Y_DEPS: ${{ runner.temp }}/c21y-uefi-deps
-          C21Y_UNIXNU: ${{ runner.temp }}/c21y-uefi-deps/UniXNU
+          C21Y_DEPS: ${{ github.workspace }}/.c21y-uefi-deps
+          C21Y_UNIXNU: ${{ github.workspace }}/.c21y-uefi-deps/UniXNU
           C21Y_ENABLE_XNU: '1'
           C21Y_FD_BASE: '0x80800000'
           C21Y_BUILD_MODE: DEBUG
