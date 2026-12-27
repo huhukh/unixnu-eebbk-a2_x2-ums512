@@ -1,0 +1,78 @@
+name: C21Y UEFI loader integration (compile only)
+on:
+  push:
+    branches: [research/c21y-uefi-integration]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  c21y-uefi-loader:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      DEPS: ${{ runner.temp }}/c21y-uefi-deps
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Host regression checks
+        run: python3 -m unittest discover -s tests -v
+      - name: Install EDK2 build dependencies
+        run: |
+          set -eux
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential uuid-dev nasm acpica-tools clang-15 lld-15 llvm-15 gcc-aarch64-linux-gnu git
+          for t in clang clang++ ld.lld llvm-ar llvm-objcopy llvm-rc llvm-nm llvm-objdump llvm-readelf; do
+            sudo ln -sf "/usr/bin/${t}-15" "/usr/bin/$t"
+          done
+      - name: Fetch pinned public dependencies
+        run: |
+          set -eux
+          mkdir -p "$DEPS"
+          fetch_pin() {
+            local name=$1 url=$2 pin=$3
+            git init -q "$DEPS/$name"
+            git -C "$DEPS/$name" remote add origin "$url"
+            git -C "$DEPS/$name" fetch -q --depth 1 origin "$pin"
+            git -C "$DEPS/$name" checkout -q --detach FETCH_HEAD
+            test "$(git -C "$DEPS/$name" rev-parse HEAD)" = "$pin"
+          }
+          fetch_pin mu_basecore https://github.com/microsoft/mu_basecore.git 6500085b307d2ff2b3631d58a53a48e6719a3a32
+          fetch_pin mu_plus https://github.com/microsoft/mu_plus.git e9bae897ea93e43cec6cc8a98d490b4b48adce48
+          fetch_pin mu_oem_sample https://github.com/microsoft/mu_oem_sample.git 9b94609629aa407ee35dd94149529e6b75818677
+          fetch_pin uefi-sheng https://github.com/UniXNU/uefi-sheng.git f8cd5789f33614fabee0901fbb512b050efbaa58
+          fetch_pin UniXNU https://github.com/UniXNU/UniXNU.git 1fdfbc52d9d3aa72e29ac7ff686a02887d22c1eb
+          git -C "$DEPS/UniXNU" submodule update --init --recursive --depth 1 drivers/DarwinBoot
+          git -C "$DEPS/mu_basecore" submodule update --init --depth 1 \
+            BaseTools/Source/C/BrotliCompress/brotli \
+            MdeModulePkg/Library/BrotliCustomDecompressLib/brotli \
+            MdePkg/Library/MipiSysTLib/mipisyst \
+            MdePkg/Library/BaseFdtLib/libfdt \
+            SecurityPkg/DeviceSecurity/SpdmLib/libspdm
+          python3 -m pip install -r "$DEPS/uefi-sheng/pip-requirements.txt"
+      - name: Build EDK2 BaseTools
+        run: |
+          set -eux
+          make -C "$DEPS/mu_basecore/BaseTools" -j2
+          mkdir -p "$DEPS/work"
+          ln -s "$DEPS/mu_basecore/BaseTools" "$DEPS/work/BaseTools"
+      - name: Compile C21Y firmware volume with UniXNU and DarwinBoot
+        env:
+          C21Y_ENV: ${{ github.workspace }}/uefi/env-linux.sh
+          C21Y_DEPS: ${{ runner.temp }}/c21y-uefi-deps
+          C21Y_UNIXNU: ${{ runner.temp }}/c21y-uefi-deps/UniXNU
+          C21Y_ENABLE_XNU: '1'
+          C21Y_FD_BASE: '0x80800000'
+          C21Y_BUILD_MODE: DEBUG
+          C21Y_JOBS: '2'
+        run: |
+          set -eux
+          # Compile-time placeholder only: this is never packaged or flashed.
+          sh uefi/build-c21y.sh
+          test -s uefi/build-c21y/realme-c21y-xnu-COMPILE-ONLY.fd
+          stat -c 'compile-only FV: %s bytes' uefi/build-c21y/realme-c21y-xnu-COMPILE-ONLY.fd
+          echo 'Hardware boot NOT tested; no boot image or flash artifact published.'
+

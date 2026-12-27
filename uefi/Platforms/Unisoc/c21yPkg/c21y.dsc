@@ -12,6 +12,9 @@
   BUILD_TARGETS                  = DEBUG|RELEASE
   SKUID_IDENTIFIER               = DEFAULT
   FLASH_DEFINITION               = c21yPkg/c21y.fdf
+  DEFINE C21Y_ENABLE_XNU         = 0
+  # No physical GOP has been qualified; suppress selection of SimpleFbDxe.
+  USE_CUSTOM_DISPLAY_DRIVER      = 1
 
 !include UMS512Pkg/UMS512Pkg.dsc.inc
 
@@ -29,6 +32,12 @@
 
 [LibraryClasses]
   MemoryMapLib|c21yPkg/Library/MemoryMapLib/MemoryMapLib.inf
+  # The shared SoC debug library also accesses A2 display/persistent-log
+  # memory. Keep serial disabled until C21Y's own handoff/sinks are verified.
+  SerialPortLib|MdePkg/Library/BaseSerialPortLibNull/BaseSerialPortLibNull.inf
+!if $(C21Y_ENABLE_XNU) == 1
+  UniXNULib|UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+!endif
 
 [Components]
   # Minimal EDK2 bring-up set. No board display, eMMC, or XNU payload drivers.
@@ -39,3 +48,13 @@
   SiliciumPkg/Drivers/RamManagerDxe/RamManagerDxe.inf
   EmbeddedPkg/Drivers/DtPlatformDxe/DtPlatformDxe.inf
   MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
+  
+!if $(C21Y_ENABLE_XNU) == 1
+  # Compile/link the generic boot manager, payload RAM disk and XNU loader.
+  # No A2 board drivers, framebuffer or storage-controller takeover.
+  UniXNUPkg/Application/UniXNU/UniXNU.inf
+  UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
+  UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
+  DarwinBootPkg/Driver/DarwinBoot.inf
+  MdeModulePkg/Universal/FvSimpleFileSystemDxe/FvSimpleFileSystemDxe.inf
+!endif
