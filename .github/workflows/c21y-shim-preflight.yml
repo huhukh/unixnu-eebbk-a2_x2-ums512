@@ -1,0 +1,27 @@
+name: C21Y BootShim header preflight
+on:
+  push:
+    branches: [research/c21y-shim-preflight]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  header-preflight:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install AArch64 cross-assembly tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm
+          clang --version
+          llvm-objcopy --version
+          llvm-nm --version
+      - name: Regression tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Compile and inspect header only (no boot image)
+        run: python3 tools/pack-device-bootimg.py --device . --uefi uefi --header-check-only
