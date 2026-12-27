@@ -352,7 +352,7 @@ jobs:
           retention-days: 3
 
       - name: Require qualification before packaging a C21Y test image
-        if: github.ref_name == 'ci/c21y-20f66-prelink'
+        if: github.ref_name == 'ci/c21y-20f66-prelink' || github.ref_name == 'ci/c21y-native-20f66-rmx3261'
         working-directory: UniXNU
         run: |
           python3 - <<'PY'
@@ -372,7 +372,7 @@ jobs:
           PY
 
       - name: Apply BBK A2 bring-up kernel patches
-        if: github.ref_name != 'ci/c21y-20f66-prelink'
+        if: github.ref_name != 'ci/c21y-20f66-prelink' && github.ref_name != 'ci/c21y-native-20f66-rmx3261'
         working-directory: UniXNU
         run: |
           set -euxo pipefail
@@ -393,6 +393,14 @@ jobs:
         run: |
           set -euo pipefail
           WORK=UniXNU/out/realme-c21y-rmx3261/ios-16.5-20F66/realme-c21y-rmx3261
+          mcopy -i "$WORK/payload/payload.img" ::/EFI/UniXNU/Payloads/kernel.macho "$RUNNER_TEMP/packed-kernel.macho"
+          cmp "$WORK/kernel/kernel.macho" "$RUNNER_TEMP/packed-kernel.macho"
+          python3 - "$WORK/kernel/kernel.json" "$RUNNER_TEMP/packed-kernel.macho" <<'PY'
+          import hashlib, json, pathlib, sys
+          report, kernel = map(pathlib.Path, sys.argv[1:])
+          if hashlib.sha256(kernel.read_bytes()).hexdigest() != json.loads(report.read_bytes())['candidate_sha256']:
+              raise SystemExit("Payload kernel differs from the verified candidate")
+          PY
           tar -C "$WORK" -czf - payload/payload.img kernel/kernel.json | \
             "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -aes256 -outform DER -out c21y.cms device/scripts/c21y-build-public.pem
       - uses: actions/upload-artifact@v4

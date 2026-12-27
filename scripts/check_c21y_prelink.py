@@ -673,3 +673,22 @@ for jump in (0x14000001,0x14000002,0x14000003):
     assert outcome["bounded_switch_sites"]==int(jump==0x14000001),outcome
 assert run((0x14000001,0x7100051f)+switch[2:])["indirect_branches_pending"]==1
 print("PASS: signed table anchors, full-width guard entry and bypass rejection")
+
+def branching_saved(words):
+    raw = struct.pack("<%dI" % (2+len(words)), 0x94000002, 0xd63f0100, *words)
+    rec = dict(module="test", pc=0x1004, op="blr", source="callee_saved_path",
+               saved_path=dict(edges=[(0x1000,19,"bl")], stop="return_boundary", operations=[]))
+    return audit.verify_saved_paths([rec], [("test",0x1000,raw,[])], emit_prelink).get("leaf_preserved",0)
+
+for branch in (0xb4000040,0x54000040,0x36000040):
+    assert branching_saved([branch,ret,0xf9400001,ret])
+    assert not branching_saved([branch,ret,0xf9400013,ret])
+    assert not branching_saved([branch,0x94000001,ret])
+assert not branching_saved([0x14000000])
+assert not branching_saved([0x14000010])
+assert not branching_saved([0xf8408c00,ret])
+assert leaf([0x8b010000,0xca010000,ret])
+assert not leaf([0x0b018000,ret])
+assert not leaf([0x8bc10000,ret])
+assert not leaf([0xf9400000,ret])
+print("PASS: all leaf paths, register writes, writeback, cycles and reserved shifts")

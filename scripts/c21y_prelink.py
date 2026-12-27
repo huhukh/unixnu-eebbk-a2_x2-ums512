@@ -126,6 +126,21 @@ def frame_first_call(blob, address, start, literals, emit):
     return None
 
 
+def volatile_register_op(w):
+    """Only defined arithmetic/logic forms writing W0..W17 or X0..X17."""
+    if w & 31 > 17:
+        return False
+    if w & 0x7f800000 in (0x12800000, 0x52800000, 0x72800000):
+        return bool(w >> 31 or not w & (1 << 22))
+    if w & 0x1f800000 == 0x11000000:
+        return (w >> 5) & 31 != 31
+    if not w >> 31 and w & (1 << 15):
+        return False  # invalid 32-bit shift >= 32
+    if w & 0x1f000000 == 0x0a000000:
+        return True  # logical shifted register
+    return w & 0x1f200000 == 0x0b000000 and (w >> 22) & 3 != 3
+
+
 def verify_saved_paths(records, code, emit):
     """Verify each crossed call in executable bytes. A fall-through path is not dispatch proof."""
     by_pc = {r["pc"]: r for r in records}
@@ -147,27 +162,37 @@ def verify_saved_paths(records, code, emit):
         key = module, dest
         if key in cache:
             return cache[key]
-        # Only a straight-line body with no SP, memory, nested transfer,
-        # or write to a nonvolatile GPR can discharge a direct crossing.
-        ok = False
-        for at in range(dest, dest+64, 4):
+        # Prove preservation on every return path of a bounded leaf.
+        # Reject cycles, indirect control flow, nested calls and writeback.
+        visited = {}
+        def walk(at):
+            if at in visited:
+                return visited[at]
+            if len(visited) >= 64:
+                return False
+            visited[at] = False
             try:
                 w = word(module, at)
             except ValueError:
-                break
+                return False
             if w == 0xd65f03c0:
-                ok = True
-                break
-            if w == 0xd503201f:
-                continue
-            if w & 31 > 17:
-                break
-            if (w & 0x7fe0ffe0 == 0x2a0003e0 or
-                    (w & 0x1f800000 == 0x11000000 and (w >> 5) & 31 != 31) or
-                    (w & 0x7f800000 in (0x12800000, 0x52800000, 0x72800000)
-                     and (w >> 31 or not w & (1 << 22)))):
-                continue
-            break
+                result = True
+            elif w == 0xd503201f or volatile_register_op(w):
+                result = walk(at + 4)
+            elif (w & 0xffc00000 in (0x39400000, 0x79400000, 0xb9400000, 0xf9400000)
+                  and w & 31 <= 17 and (w >> 5) & 31 != 31):
+                # Unsigned-offset LDR[B/H/W/X] has no base writeback.
+                result = walk(at + 4)
+            elif w & 0xfc000000 == 0x14000000:
+                result = walk(emit.pc_relative_target(w, at)[0])
+            elif (w & 0xff000010 == 0x54000000 or
+                  w & 0x7e000000 in (0x34000000, 0x36000000)):
+                result = walk(at + 4) and walk(emit.pc_relative_target(w, at)[0])
+            else:
+                result = False
+            visited[at] = result
+            return result
+        ok = walk(dest)
         cache[key] = ok
         return ok
 
@@ -316,17 +341,8 @@ def same_register_leaf(original, candidate, source, destination, old, new, preli
             return True
         if w == 0xd503201f:
             continue
-        if w & 31 > 17:
+        if not volatile_register_op(w):
             return False
-        if w & 0x7f800000 in (0x12800000, 0x52800000, 0x72800000):
-            if w >> 31 == 0 and w & (1 << 22):
-                return False
-            continue
-        if w & 0x1f800000 == 0x11000000 and (w >> 5) & 31 != 31:
-            continue
-        if w & 0x7fe0ffe0 == 0x2a0003e0:
-            continue
-        return False
     return False
 
 
