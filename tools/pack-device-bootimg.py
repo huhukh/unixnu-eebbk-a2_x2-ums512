@@ -40,6 +40,9 @@ from pathlib import Path
 
 DEFAULTS = {'header_version': 0, 'base': 0, 'kernel_offset': 0x8000,
             'tags_offset': 0x1e00000, 'pagesize': 4096, 'dtb_offset': 0x1f00000}
+# Keep the loader-facing fields distinct from physical FD relocation parameters.
+ARM64_IMAGE_TEXT_OFFSET = 0x80000
+ARM64_IMAGE_FLAGS = 0xA
 
 
 def sha256_file(path):
@@ -80,6 +83,13 @@ def compile_shim(uefi, base, size, requires_header, scratch, shim_flags):
     ]
     if shim_flags:
         flags.extend(['-D{}'.format(f) for f in shim_flags])
+    if requires_header:
+        # BootShim.S otherwise defaults text_offset to FD_BASE and flags to
+        # zero, which contradicts this packer's own header validation.
+        flags.extend([
+            '-DIMAGE_TEXT_OFFSET=0x{:x}'.format(ARM64_IMAGE_TEXT_OFFSET),
+            '-DIMAGE_FLAGS=0x{:x}'.format(ARM64_IMAGE_FLAGS),
+        ])
 
     subprocess.run([clang, '--target=aarch64-none-elf', '-c', str(source), '-o', str(obj)] + flags, check=True)
     subprocess.run([objcopy, '-O', 'binary', str(obj), str(scratch / 'shim.bin')], check=True)
@@ -107,14 +117,14 @@ def compile_shim(uefi, base, size, requires_header, scratch, shim_flags):
         if shim[56:60] != b'ARM\x64':
             raise SystemExit('no ARMd magic at offset 56')
         text_offset, image_size = struct.unpack_from('<QQ', shim, 8)
-        expected_text_offset = 0x80000
+        expected_text_offset = ARM64_IMAGE_TEXT_OFFSET
         expected_image_size = len(shim) + size
         if text_offset != expected_text_offset:
             raise SystemExit(f'bootshim text_offset=0x{text_offset:x}, expected 0x{expected_text_offset:x}')
         if image_size != expected_image_size:
             raise SystemExit(f'bootshim image_size=0x{image_size:x}, expected 0x{expected_image_size:x}')
         flags_val = struct.unpack_from('<Q', shim, 24)[0]
-        expected_flags = 0xA
+        expected_flags = ARM64_IMAGE_FLAGS
         if flags_val != expected_flags:
             raise SystemExit(f'bootshim flags=0x{flags_val:x}, expected 0x{expected_flags:x}')
 
@@ -134,6 +144,8 @@ def main(argv=None):
                         help='gzip the BootShim+FD kernel (reference variant only; the device expects a raw kernel)')
     parser.add_argument('-o', '--output', default='dist/boot.img')
     parser.add_argument('--report', default=None, help='write a JSON report here')
+    parser.add_argument('--header-check-only', action='store_true',
+                        help='compile and check the shim header in a temporary directory; never create a boot image')
     args = parser.parse_args(argv)
 
     unixnu = Path(args.unixnu).resolve()
@@ -142,13 +154,46 @@ def main(argv=None):
     fd = Path(args.fd).resolve()
     dtb = Path(args.dtb).resolve()
     output = Path(args.output).resolve()
-    output.parent.mkdir(parents=True, exist_ok=True)
-
     board = tomllib.loads((device / 'board.toml').read_text())
-    config_name = board.get('firmware', {}).get('config')
+    config_name = args.config or board.get('firmware', {}).get('config')
     if not config_name:
         raise SystemExit(f'{device}/board.toml has no [firmware] config')
     image, config, board, config_path = merge_image_settings(device, uefi, config_name)
+
+    fd_cfg = config.get('uefi_fd', {})
+    base, size = fd_cfg.get('base'), fd_cfg.get('size')
+    if base is None or size is None:
+        raise SystemExit(f'{config_path} has no [uefi_fd] base/size')
+    boot_shim_cfg = config.get('boot_shim', {})
+    requires_header = boot_shim_cfg.get('requires_kernel_header', True)
+    shim_flags = boot_shim_cfg.get('shim_flags', [])
+
+    if args.header_check_only:
+        if not requires_header:
+            raise SystemExit('--header-check-only requires an ARM64 Image header')
+        with tempfile.TemporaryDirectory(prefix='shim-header-check-') as name:
+            shim = compile_shim(uefi, base, size, requires_header, Path(name), shim_flags)
+            text_offset, image_size, flags_val = struct.unpack_from('<QQQ', shim, 8)
+            print(json.dumps({
+                'result': 'PASS',
+                'text_offset': hex(text_offset),
+                'image_size': hex(image_size),
+                'flags': hex(flags_val),
+                'shim_bytes': len(shim),
+                'hardware_tested': False,
+                'boot_image_created': False,
+                'note': 'Header structure only; FD relocation and execution safety are unverified.',
+            }, indent=2))
+        return 0
+
+    # Do not turn a successful header check into a flashable-looking artifact:
+    # C21Y has no validated firmware memory map or board-specific handoff, and
+    # the sibling A2 platform firmware is not a substitute.
+    if (config_name == 'realme-c21y'
+            or board.get('board', {}).get('name') == 'realme-c21y-rmx3261'
+            or board.get('firmware', {}).get('config') == 'realme-c21y'):
+        raise SystemExit('C21Y boot image packaging blocked: firmware handoff/memory map unverified. '
+                         'Use --header-check-only for a non-bootable structure test.')
 
     for path, what in ((unixnu / 'scripts/unixnu/bootimg.py', 'UniXNU bootimg.py'),
                        (uefi / 'BootShim/BootShim.S', 'BootShim.S'),
@@ -156,17 +201,9 @@ def main(argv=None):
                        (config_path, 'UEFI device config toml'), (fd, 'firmware volume'), (dtb, 'device tree')):
         if not path.exists():
             raise SystemExit(f'missing {what}: {path}')
-
-    fd_cfg = config.get('uefi_fd', {})
-    base, size = fd_cfg.get('base'), fd_cfg.get('size')
-    if base is None or size is None:
-        raise SystemExit(f'{config_path} has no [uefi_fd] base/size')
     if fd.stat().st_size != size:
         raise SystemExit(f'firmware volume is {fd.stat().st_size:#x} bytes, config says {size:#x}')
-
-    boot_shim_cfg = config.get('boot_shim', {})
-    requires_header = boot_shim_cfg.get('requires_kernel_header', True)
-    shim_flags = boot_shim_cfg.get('shim_flags', [])
+    output.parent.mkdir(parents=True, exist_ok=True)
 
     kernel_cfg = config.get('boot_image_kernel', {})
     compression = kernel_cfg.get('kernel_compression', 'none')
@@ -230,3 +267,4 @@ def main(argv=None):
 
 if __name__ == '__main__':
     sys.exit(main())
+
