@@ -692,3 +692,8 @@ assert not leaf([0x0b018000,ret])
 assert not leaf([0x8bc10000,ret])
 assert not leaf([0xf9400000,ret])
 print("PASS: all leaf paths, register writes, writeback, cycles and reserved shifts")
+assert branching_saved([0xb0ff9c28,0x91346d08,0xb0ff9c49,0x910bf529,0x7100001f,0x9a880128,ret])
+for op in (0xb0ff9c33, 0x9a880133, 0x9a880928, 0x5100001f, 0x9a880132):
+    assert not branching_saved([op,ret])
+assert not leaf([0xb0ff9c28,ret])
+print("PASS: saved register proof for address selection kept separate from relocation")

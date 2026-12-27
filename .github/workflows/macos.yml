@@ -351,6 +351,21 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+      - name: Preserve encrypted RMX3261 diagnostics even when qualification fails
+        if: github.ref_name == 'ci/c21y-native-20f66-rmx3261'
+        run: |
+          set -euo pipefail
+          WORK=UniXNU/out/realme-c21y-rmx3261/ios-16.5-20F66/realme-c21y-rmx3261
+          python3 device/scripts/report-c21y-blockers.py "$WORK/kernel/kernel.json" "$WORK/kernel/kernel.macho" pending.csv
+          tar -czf - pending.csv -C "$WORK" kernel/kernel.json | \
+            "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -aes256 -outform DER -out audit.cms device/scripts/c21y-build-public.pem
+      - uses: actions/upload-artifact@v4
+        if: github.ref_name == 'ci/c21y-native-20f66-rmx3261'
+        with:
+          name: c21y-audit-encrypted
+          path: audit.cms
+          retention-days: 3
+
       - name: Require qualification before packaging a C21Y test image
         if: github.ref_name == 'ci/c21y-20f66-prelink' || github.ref_name == 'ci/c21y-native-20f66-rmx3261'
         working-directory: UniXNU

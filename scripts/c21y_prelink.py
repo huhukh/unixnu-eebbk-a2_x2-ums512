@@ -177,7 +177,13 @@ def verify_saved_paths(records, code, emit):
                 return False
             if w == 0xd65f03c0:
                 result = True
-            elif w == 0xd503201f or volatile_register_op(w):
+            elif (w == 0xd503201f or volatile_register_op(w)
+                  # ADR/ADRP only changes Rd. Address correctness is checked separately.
+                  or (w & 0x1f000000 == 0x10000000 and w & 31 <= 17)
+                  # CMP/CMN immediate sets flags without changing a GPR.
+                  or w & 0x3f80001f == 0x3100001f
+                  # Conditional select group with bit 11 clear.
+                  or (w & 0x3fe00800 == 0x1a800000 and w & 31 <= 17)):
                 result = walk(at + 4)
             elif (w & 0xffc00000 in (0x39400000, 0x79400000, 0xb9400000, 0xf9400000)
                   and w & 31 <= 17 and (w >> 5) & 31 != 31):
