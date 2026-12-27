@@ -106,8 +106,15 @@ static bool himaxSpiExchange(Spi2 &spi, const uint8_t *cmd, size_t n, uint8_t *r
 
 bool readHimaxEvent(Spi2 &spi,const uint8_t *cmd,size_t n,uint8_t *rx,size_t bytes)
 {
-    return cmd && n==3 && cmd[1]==0x30 && bytes==C21YHimax::kReportBytes &&
-           himaxSpiExchange(spi,cmd,n,rx,bytes);
+    if (!cmd || n!=3 || cmd[0]!=0xf3 || cmd[1]!=0x30 || cmd[2] ||
+        !rx || bytes!=C21YHimax::kReportBytes) return false;
+    // HX83102D event stack requires AHB burst off across the read.
+    const uint8_t disable[] = {0xf2,0x11,0};
+    const uint8_t enable[] = {0xf2,0x11,1};
+    if (!himaxSpiExchange(spi,disable,sizeof(disable),nullptr,0)) return false;
+    const bool received=himaxSpiExchange(spi,cmd,n,rx,bytes);
+    const bool restored=himaxSpiExchange(spi,enable,sizeof(enable),nullptr,0);
+    return received && restored;
 }
 
 bool attachBoard(Board &b, uint32_t width, uint32_t height, bool enableTouch)

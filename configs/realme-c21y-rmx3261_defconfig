@@ -3,6 +3,7 @@
 # Experimental first-bring-up kernel configuration.
 # C21YUI is a board-specific archive. The upstream Adreno and display stacks stay off.
 CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_EXTRA_CFLAGS="-DXNU_NATIVE_SDHCI_BLOCK=1"
 CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/sdhciblock/libSdhciBlock.a -Wl,-force_load,{tree}/build/c21y-ui/libC21YUI.a"
 CONFIG_XNU_ARMVIRT_PLATFORM=n
 CONFIG_XNU_ARM_DT_PLATFORM=y

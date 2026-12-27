@@ -139,7 +139,10 @@ bool NativeC21YDisplay::startWarmBoot()
     else return false;
     const uint32_t pitch=pitchWords*4u;
     const uint64_t span=static_cast<uint64_t>(pitch)*C21YUI::PanelHeight;
-    if (!front || front<0x80000000u || front>0xffffffffULL-span) return false;
+    // Restrict warm scanout to the A.119 splash and logo allocations.
+    const uint64_t end=uint64_t(front)+span;
+    if (!((front>=0x9d000000u && end<=0x9d9e4000ULL) ||
+          (front>=0x9e000000u && end<=0x9e9e4000ULL))) return false;
     // The bootloader logo stays untouched in its live front buffer. The new
     // frame is rendered into a private contiguous page allocated from the
     // kernel, then latched through the normal UPDATE_DONE register path.

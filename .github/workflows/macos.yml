@@ -12,7 +12,7 @@ name: macOS kernel + payload
 
 on:
   push:
-    branches: [ci/c21y-20f66-prelink]
+    branches: [ci/c21y-20f66-prelink, ci/c21y-native-20f66-rmx3261]
   workflow_dispatch:
     inputs:
       steps:
@@ -61,12 +61,12 @@ defaults:
 jobs:
   kernel:
     name: XNU kernel + payload
-    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 360
     env:
       UNIXNU_IPSW: ${{ inputs.ipsw_url }}
       UNIXNU_UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id || '0x8015' }}
-      BUILD_PAYLOAD: ${{ (github.event_name == 'push' && github.ref_name == 'ci/c21y-20f66-prelink') || contains(inputs.steps, 'payload') }}
+      BUILD_PAYLOAD: ${{ (github.event_name == 'push') || contains(inputs.steps, 'payload') }}
     steps:
       - name: Check out the device repository
         uses: actions/checkout@v4
@@ -232,7 +232,7 @@ jobs:
           ./unixnu status -D "$GITHUB_WORKSPACE/device" | tee "$GITHUB_WORKSPACE/status.txt"
 
       - name: Test C21Y panel sequencing and HX83102D reports
-        if: github.ref_name == 'ci/c21y-20f66-prelink' || github.ref_name == 'ci/c21y-skyworth-display'
+        if: github.event_name == 'push' || github.ref_name == 'ci/c21y-skyworth-display'
         run: |
           set -euo pipefail
           xcrun clang++ -std=c++11 -Wall -Wextra -Werror -DC21Y_HIMAX_SELF_TEST \
@@ -385,6 +385,20 @@ jobs:
           set -euxo pipefail
           command -v mformat || HOMEBREW_NO_AUTO_UPDATE=1 brew install mtools
           ./unixnu build payload 2>&1 | tee "$GITHUB_WORKSPACE/payload.log"
+
+      - name: Encrypt RMX3261 build for the local packaging host
+        if: github.ref_name == 'ci/c21y-native-20f66-rmx3261'
+        run: |
+          set -euo pipefail
+          WORK=UniXNU/out/realme-c21y-rmx3261/ios-16.5-20F66/realme-c21y-rmx3261
+          tar -C "$WORK" -czf - payload/payload.img kernel/kernel.json | \
+            "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -aes256 -outform DER -out c21y.cms device/scripts/c21y-build-public.pem
+      - uses: actions/upload-artifact@v4
+        if: github.ref_name == 'ci/c21y-native-20f66-rmx3261'
+        with:
+          name: c21y-native-encrypted
+          path: c21y.cms
+          retention-days: 3
 
       - name: Report artifacts
         if: always()

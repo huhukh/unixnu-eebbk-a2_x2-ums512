@@ -756,7 +756,7 @@ bool NativeSdhciBlock::start(IOService *provider)
         return false;
     }
     mapping = provider->mapDeviceMemoryWithIndex(0, kIOMapAnywhere | kIOMapInhibitCache);
-    if (!mapping || mapping->getLength() < 0x1000) {
+    if (!mapping || mapping->getPhysicalAddress() != 0x71400000ULL || mapping->getLength() < 0x1000) {
         IOLog("NativeSdhciBlock: cannot map the controller registers\n");
         return false;
     }
@@ -804,7 +804,11 @@ bool NativeSdhciBlock::start(IOService *provider)
         return false;
     }
 
-    readExtCsd();
+    // Captured DP6DAB geometry on this RMX3261.
+    if (!readExtCsd() || native_sdhci_ext_csd_sectors != 122142720U) {
+        IOLog("NativeSdhciBlock: unexpected eMMC geometry\n");
+        return false;
+    }
     if (!readGptHeader() || !findUserdataPartition()) {
         IOLog("NativeSdhciBlock: eMMC read path not proven, no block device published\n");
         return false;
@@ -825,7 +829,7 @@ bool NativeSdhciBlock::start(IOService *provider)
     if (systemOsBlocks && !publishWindow(systemOsDevice, systemOsFirstLba, systemOsBlocks, false)) {
         IOLog("NativeSdhciBlock: could not publish SystemOS\n");
     }
-    if (dataBlocks && !publishWindow(dataDevice, dataFirstLba, dataBlocks, true)) {
+    if (dataBlocks && !publishWindow(dataDevice, dataFirstLba, dataBlocks, false)) {
         IOLog("NativeSdhciBlock: could not publish Data\n");
     }
     registerService();

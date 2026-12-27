@@ -34,6 +34,17 @@
             status = "disabled";
         };
 
+        mmc@71400000 {
+            compatible = "unixnu,sdhci-block", "sprd,sdhc-r11p1";
+            unixnu,adt-name = "sdhci";
+            reg = <0 0x71400000 0 0x1000>;
+            interrupt-parent = <&gic>;
+            interrupts = <0 10 4>;
+            bus-width = <8>;
+            non-removable;
+            status = "okay";
+        };
+
         /* The stock overlay and sysfs identify Himax on SPI2 / CS0.
          * GPIO 144 (IRQ) and 145 (reset) need a C21Y GPIO provider.
          */
@@ -42,7 +53,10 @@
             reg = <0 0x70a00000 0 0x1000>;
             #address-cells = <1>;
             #size-cells = <0>;
-            status = "disabled";
+            unixnu,adt-name = "spi2";
+            interrupt-parent = <&gic>;
+            interrupts = <0 7 4>;
+            status = "okay";
 
             touchscreen@0 {
                 compatible = "himax,hxcommon";
@@ -52,7 +66,10 @@
                 spi-cpha;
                 touchscreen-size-x = <720>;
                 touchscreen-size-y = <1600>;
-                status = "disabled";
+                touchscreen-max-pressure = <200>;
+                himax,display-coords = <0 720 0 1600>;
+                himax,panel-coords = <0 720 0 1600>;
+                status = "okay";
             };
         };
     };
