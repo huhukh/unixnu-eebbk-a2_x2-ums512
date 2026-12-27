@@ -64,6 +64,36 @@ static IOMemoryMap *allocateDisplayPage(size_t length,uint64_t *physical)
     *physical=address;
     return map;
 }
+#if defined(C21Y_HAS_HID_DEVICE)
+static IOMemoryMap *warmTouch(uint32_t &frequency)
+{
+    auto *gate=mapDisplayPhysical(0x71000000,4096);
+    if (!gate) return nullptr;
+    const auto apb=C21YUI::registers(*gate);
+    const bool clockOn=(apb.read(apb.context,0)&(1u<<7))!=0;
+    gate->release();
+    if (!clockOn) return nullptr;
+
+    auto *clock=mapDisplayPhysical(0x20200000,4096);
+    if (!clock) return nullptr;
+    const auto clk=C21YUI::registers(*clock);
+    const uint32_t cfg=clk.read(clk.context,0x50);
+    clock->release();
+    constexpr uint32_t parents[]={26000000,128000000,153600000,192000000};
+    frequency=parents[cfg&3]/(1+((cfg>>8)&7));
+
+    auto *map=mapDisplayPhysical(0x70a00000,4096);
+    if (!map) return nullptr;
+    const auto io=C21YUI::registers(*map);
+    // The UEFI Himax driver can leave its idle full-duplex mode selected.
+    // Release only that known handoff, with DMA and interrupts disabled.
+    if (io.read(io.context,8)==0x2f21 && io.read(io.context,12)==0x3000 &&
+        !io.read(io.context,0x10) && !io.read(io.context,0x20) &&
+        !(io.read(io.context,0x34)&0x100)) io.write(io.context,12,0);
+    return map;
+}
+#endif
+
 static bool warmFlush(void *,const C21YUI::Scanout &,size_t)
 {
     __asm__ volatile("dsb sy" ::: "memory");
@@ -174,7 +204,18 @@ bool NativeC21YDisplay::startWarmBoot()
     resources.pollUpdateDone=true;
     C21YUI::PlatformDevices devices{};
     devices.dpu={dpu_,0};
-    if (!platform_.start(resources,devices,false)) {
+    bool started=false;
+#if defined(C21Y_HAS_HID_DEVICE)
+    if (auto *spi=warmTouch(resources.video.spiSourceHz)) {
+        resources.video.spi=spi;
+        resources.pollTouch=true;
+        started=platform_.start(resources,devices,false);
+        spi->release(); // Bridge retains the mapping on success
+        resources.video.spi=nullptr;
+        resources.pollTouch=false;
+    }
+#endif
+    if (!started && !platform_.start(resources,devices,false)) {
         page_[0]=page_[1]=nullptr;
         page0->release();
         page1->release();

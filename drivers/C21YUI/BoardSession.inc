@@ -39,6 +39,20 @@ bool BoardSession::startInput()
     }
     hid_=device;
     device->registerService();
+    if (r_.pollTouch) {
+        // GPIO 144 is not a GIC interrupt. Poll the event stack on the
+        // display work loop until the board has a GPIO interrupt provider.
+        touchTimer_=IOTimerEventSource::timerEventSource(ui_,
+            [](OSObject *owner,IOTimerEventSource *timer) {
+                auto *ui=OSDynamicCast(C21YUIService,owner);
+                if (!ui || ui->isInactive() || !ui->inputAvailable()) return;
+                ui->onTouch(mach_absolute_time());
+                if (ui->inputAvailable()) timer->setTimeoutMS(16);
+            });
+        if (!touchTimer_) return false;
+        added_=r_.loop->addEventSource(touchTimer_)==kIOReturnSuccess;
+        return added_;
+    }
     irq_=IOInterruptEventSource::interruptEventSource(ui_,
         [](OSObject *owner,IOInterruptEventSource *source,int) {
             auto *ui=OSDynamicCast(C21YUIService,owner);
@@ -52,6 +66,18 @@ bool BoardSession::startInput()
 #else
     return false;
 #endif
+}
+
+static bool runningSkyworthTouch(const Handoff &video)
+{
+    if (!kernelMapping(video.spi,4096) || video.spi->getPhysicalAddress()!=0x70a00000)
+        return false;
+    Spi2 spi{registers(*video.spi),video.spiSourceHz,false};
+    uint8_t packet[C21YHimax::kReportBytes]={};
+    C21YHimax::Report report{};
+    const uint8_t command[]={0xf3,0x30,0};
+    return readHimaxEvent(spi,command,sizeof(command),packet,sizeof(packet)) &&
+           C21YHimax::decode(packet,sizeof(packet),report);
 }
 
 bool BoardSession::start(const Resources &r)
@@ -72,8 +98,9 @@ bool BoardSession::start(const Resources &r)
 #if !defined(C21Y_HAS_HID_DEVICE)
         return false;
 #endif
-        if (!r.touchController || r.interruptIndex<0 || !r.video.spiSourceHz ||
-            (!!r.firmware == !!r.confirmRunningHimax)) return false;
+        if ((!r.pollTouch && (!r.touchController || r.interruptIndex<0)) || !r.video.spiSourceHz ||
+            (r.pollTouch ? (r.firmware || r.confirmRunningHimax) :
+                           (!!r.firmware == !!r.confirmRunningHimax))) return false;
     } else if (r.firmware || r.confirmRunningHimax || r.touchController) return false;
     r_=r;
     if (!bindCompositor() || !r_.claim(r_.video.owner)) {
@@ -97,7 +124,9 @@ bool BoardSession::start(const Resources &r)
     if (r_.video.spi) {
         if (r_.firmware) loaded_=r_.useHimaxSPIBoot ?
             HimaxTransport(*r_.firmware).load(r_.video) : loadSkyworthRAM(*r_.firmware);
-        if (r_.firmware ? !loaded_ : !r_.confirmRunningHimax(r_.video.owner)) {
+        const bool ready=r_.pollTouch ? runningSkyworthTouch(r_.video) :
+                         (r_.firmware ? loaded_ : r_.confirmRunningHimax(r_.video.owner));
+        if (!ready) {
             stop();
             return false;
         }
@@ -149,7 +178,9 @@ bool BoardSession::showSolid(uint32_t color,uint64_t sequence)
     const size_t words=size_t(r_.video.pitchBytes)*PanelHeight/4;
     for (size_t i=0;i<words;++i) pixels[i]=color;
     __asm__ volatile("dsb sy" ::: "memory");
-    return ui_->display(*page,0,r_.video.pitchBytes,r_.video.output,sequence,true);
+    if (!ui_->display(*page,0,r_.video.pitchBytes,r_.video.output,sequence,true)) return false;
+    if (touchTimer_ && ui_->inputAvailable()) touchTimer_->setTimeoutMS(16);
+    return true;
 }
 
 bool BoardSession::copyFrame(const SurfaceLease &s,uint64_t sequence)
@@ -197,6 +228,12 @@ void BoardSession::stop()
         r_.compositor.unsubscribe(r_.compositor.context,this);
     }
     unbindCompositor();
+    if (touchTimer_) {
+        touchTimer_->cancelTimeout();
+        if (added_) r_.loop->removeEventSource(touchTimer_);
+        touchTimer_->release();
+        touchTimer_=nullptr;
+    }
     if (irq_) {
         irq_->disable();
         if (added_) r_.loop->removeEventSource(irq_);

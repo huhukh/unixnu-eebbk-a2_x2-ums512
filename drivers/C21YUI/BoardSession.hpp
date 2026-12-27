@@ -6,6 +6,7 @@
 #include "G52ScanoutVM.hpp"
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOInterruptEventSource.h>
+#include <IOKit/IOTimerEventSource.h>
 #include "PanelPlatform.hpp"
 class IOSurface;
 
@@ -65,6 +66,7 @@ struct Resources {
     const HimaxRAM *firmware;
     bool (*confirmRunningHimax)(void *);
     const PanelWiring *wiring;
+    bool pollTouch;
     bool pollUpdateDone;
     bool directFrames; // owner supplies a synchronized SurfaceLease
     bool useHimaxSPIBoot;
@@ -84,6 +86,7 @@ class BoardSession {
     bool compositorOnline() const;
     void unbindCompositor();
     IOInterruptEventSource *irq_=nullptr;
+    IOTimerEventSource *touchTimer_=nullptr;
     bool subscribed_=false,claimed_=false,panel_=false,added_=false,active_=false,loaded_=false;
     struct ClockState {
         Region ahb,clk,pmu,host;

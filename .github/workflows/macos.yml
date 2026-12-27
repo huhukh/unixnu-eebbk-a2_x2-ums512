@@ -61,7 +61,7 @@ defaults:
 jobs:
   kernel:
     name: XNU kernel + payload
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 360
     env:
       UNIXNU_IPSW: ${{ inputs.ipsw_url }}
@@ -216,6 +216,7 @@ jobs:
           export HOMEBREW_NO_AUTO_UPDATE=1
           command -v dtc || brew install dtc
           command -v unifdef || brew install unifdef
+          test -x "$(brew --prefix llvm@20)/bin/clang" || brew install llvm@20
           LLVM_BIN="$(brew --prefix llvm@20)/bin"
           test -x "$LLVM_BIN/clang"
           echo "$LLVM_BIN" >> "$GITHUB_PATH"

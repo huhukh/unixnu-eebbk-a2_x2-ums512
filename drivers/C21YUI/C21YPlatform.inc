@@ -70,7 +70,9 @@ Compositor C21YPlatform::receiver()
 bool C21YPlatform::start(const Resources &r,const PlatformDevices &devices,bool useReceiver)
 {
     if (config_.owner || !r.owner || r.owner->isInactive() || !r.video.page[0] ||
-        !r.video.page[1] || r.video.dpu || r.video.spi || !devices.dpu.device ||
+        !r.video.page[1] || r.video.dpu || !devices.dpu.device ||
+        (r.pollTouch ? (!r.video.spi || !r.directFrames || r.touchController ||
+                        devices.spi.device || r.firmware) : !!r.video.spi) ||
         (!!devices.spi.device!=!!r.touchController) || (r.clocks && !r.wiring) ||
         (useReceiver && (r.directFrames || r.compositor.subscribe || r.compositor.subscribe20F66 ||
                          r.compositor.unsubscribe || r.compositor.lock || r.compositor.unlock)))
