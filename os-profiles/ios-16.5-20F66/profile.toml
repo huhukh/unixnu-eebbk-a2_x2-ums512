@@ -12,6 +12,7 @@
 
 [os]
 name = "ios-16.5-20F66"
+ios_version = "16.5"
 darwin = "22.5.0"
 xnu_version = "8796.121.2"
 xnu_revision = "c54f35ca767986246321eb901baf8f5ff7923f6a"

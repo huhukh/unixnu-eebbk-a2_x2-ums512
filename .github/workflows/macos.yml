@@ -251,6 +251,7 @@ jobs:
         run: |
           set -euxo pipefail
           ./unixnu build kernel --skip-prelink 2>&1 | tee "$GITHUB_WORKSPACE/kernel.log"
+          python3 "$GITHUB_WORKSPACE/device/scripts/check-c21y-target.py" out/*/*/*/kernel/kernel.macho
 
       - name: Full prelink with verified 20F66 inputs
         working-directory: UniXNU
@@ -313,6 +314,7 @@ jobs:
                   f.write(f'{key} = {json.dumps(spec[key])}\n')
           PY
           ./unixnu build prelink 2>&1 | tee "$GITHUB_WORKSPACE/prelink.log"
+          python3 "$GITHUB_WORKSPACE/device/scripts/check-c21y-target.py" "$WORK/kernel/kernel.macho"
 
       - name: Check the SdhciBlock storage bindings against the kernel
         # The driver's IOStorageFamily imports are bound to absolute addresses

@@ -5,7 +5,7 @@ IOStorageFamily (IOBlockStorageDevice, IOMedia, ...) is not part of the XNU
 kernel link.  UniXNU binds the block transports to the original kernelcache
 through the qualified storage audit; for this device the same dispatch table,
 protected constructor, base destructor and metaclass addresses were derived from
-the pinned iPadOS 17.7.11 kernelcache (drivers/SdhciBlock/storage-bindings.json,
+the pinned iOS 16.5 20F66 kernelcache (drivers/SdhciBlock/storage-bindings.json,
 see build/derive-sdhciblock-bindings2.py) and are bound here with absolute
 symbols:
 
@@ -174,8 +174,9 @@ def main():
     for command_id, offset, length in commands:
         if command_id == 0x32:
             deployment = struct.unpack_from("<II", data, offset + 8)
-    if deployment != (2, 0x110000):
+    if deployment != (2, 0x100500):
         raise SystemExit(f"Unexpected platform deployment {deployment}")
+    print("NativeSdhciBlock: verified iOS 16.5 deployment")
 
     symbols = parse_symbols(data, commands)
     sections = parse_sections(data, commands)
