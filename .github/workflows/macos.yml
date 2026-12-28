@@ -61,7 +61,7 @@ defaults:
 jobs:
   kernel:
     name: XNU kernel + payload
-    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 360
     env:
       UNIXNU_IPSW: ${{ inputs.ipsw_url }}
@@ -359,7 +359,8 @@ jobs:
           set -euo pipefail
           WORK=UniXNU/out/realme-c21y-rmx3261/ios-16.5-20F66/realme-c21y-rmx3261
           python3 device/scripts/report-c21y-blockers.py "$WORK/kernel/kernel.json" "$WORK/kernel/kernel.macho" pending.csv
-          tar -czf - pending.csv -C "$WORK" kernel/kernel.json | \
+          python3 device/scripts/replay-c21y-routes.py "$WORK/kernel/kernel.macho" "$WORK/kernel/kernel.json" "$WORK/tree/kits/XnuPrelink" routes.csv --original UniXNU/out/ipsw/20F66/kernelcache.decompressed
+          tar -czf - pending.csv routes.csv routes-adrp.csv -C "$WORK" kernel/kernel.json | \
             "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -aes256 -outform DER -out audit.cms device/scripts/c21y-build-public.pem
       - uses: actions/upload-artifact@v4
         if: github.ref_name == 'ci/c21y-native-20f66-rmx3261'

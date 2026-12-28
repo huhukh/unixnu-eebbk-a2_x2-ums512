@@ -141,7 +141,7 @@ def volatile_register_op(w):
     return w & 0x1f200000 == 0x0b000000 and (w >> 22) & 3 != 3
 
 
-def verify_saved_paths(records, code, emit):
+def verify_saved_paths(records, code, emit, paired_leaves=()):
     """Verify each crossed call in executable bytes. A fall-through path is not dispatch proof."""
     by_pc = {r["pc"]: r for r in records}
     by_module = {}
@@ -231,8 +231,16 @@ def verify_saved_paths(records, code, emit):
                 if not link or link["op"] != "blr" or link["reg"] != (w >> 5) & 31 or link["module"] != module:
                     raise ValueError("Orphan BLR crossing")
                 target = link.get("candidate_target")
-                # A fall-through target cannot prove the runtime call boundary.
                 proven = False
+                # Only use targets reconstructed through immutable chains in
+                # both images. A fall-through target is not dispatch evidence.
+                if type(target) is int and target > 0 and target % 4 == 0:
+                    if link.get("evidence") == "component":
+                        proven = preserves(module, target)
+                    elif link.get("evidence") == "identical_leaf":
+                        proven = target in paired_leaves
+                if proven:
+                    stats["paired_blr_preserved"] += 1
             else:
                 raise ValueError("Saved path call opcode mismatch")
             stats[op] += 1
@@ -292,7 +300,14 @@ def verify_code_and_storage(candidate, original, report, bindings, prelink, emit
                         raise ValueError(f"PC-relative target changed for {name} at {pc:#x}")
                     count += 1
     verified_sites = verify_indirect_sites(report["c21y_indirect_sites"], transfers)
-    report["c21y_saved_audit"] = verify_saved_paths(report["c21y_indirect_sites"], checked_code, emit)
+    wanted = {s["candidate_target"] for s in report["c21y_indirect_sites"]
+              if s["op"] == "blr" and s.get("evidence") == "identical_leaf"}
+    paired_leaves = {b["new_target"] for b in report["bindings"]
+                     if b["kind"] == "kernel" and b["new_target"] in wanted
+                     and same_register_leaf(original, candidate, source, image["segments"],
+                                            b["target"], b["new_target"], prelink)}
+    report["c21y_saved_audit"] = verify_saved_paths(report["c21y_indirect_sites"], checked_code, emit,
+                                                    paired_leaves)
     print(f"Saved register crossings: {report['c21y_saved_audit']}")
     pages, tables = verify_graph_sites(report["c21y_page_paths"], report["c21y_indirect_sites"],
                                        checked_code, emit)
@@ -2286,6 +2301,25 @@ def local_text_names(data, image, targets):
     return names
 
 
+def nvram_wrapper(data, segments, address, symbols, prelink, emit):
+    """Recognize a complete arm64 bool wrapper around setPropertyInternal."""
+    def executable(va, size):
+        return va % 4 == 0 and any(seg["initprot"] == 5 and seg["va"] <= va and
+            va + size <= seg["va"] + min(seg["size"],seg["filesize"]) for seg in segments)
+    if not executable(address, 28):
+        return None
+    off = prelink.backed_offset(segments, address, 28, len(data))
+    ops = struct.unpack_from("<7I", data, off)
+    if (ops[:2] != (0xa9bf7bfd,0x910003fd) or ops[2] >> 26 != 0x25 or
+            ops[3:] != (0x7100001f,0x1a9f17e0,0xa8c17bfd,0xd65f03c0)):
+        return None
+    target = emit.pc_relative_target(ops[2], address+8)[0]
+    required = "__ZN9IODTNVRAM19setPropertyInternalEPK8OSSymbolP8OSObject"
+    if executable(target,4) and required in symbols.get(target, ()):
+        return target
+    return None
+
+
 def inspect_object_slots(candidate, original, report, prelink, emit):
     """Record nominal dispatch candidates without assuming an exact runtime type."""
     from bisect import bisect_right
@@ -2451,6 +2485,16 @@ def inspect_object_slots(candidate, original, report, prelink, emit):
                 site["stock_symbol_source"] = "local_text"
                 counts["local_text_matches"] += 1
         site["stock_target_symbols"] = stock_names
+        if (not stock_names and nominal == "9IODTNVRAM" and delta == 184
+                and "__ZN9IODTNVRAM11setPropertyEPK8OSSymbolP8OSObject" in site["target_symbols"]):
+            old = nvram_wrapper(original, stock["segments"], stock_target, stock_exports, prelink, emit)
+            new = nvram_wrapper(candidate, image["segments"], pointer[0], exports, prelink, emit)
+            site["nvram_internal_targets"] = [old, new]
+            print("IODTNVRAM paired setProperty wrappers:", bool(old and new))
+            # An unnamed stock method remains unnamed. Keep its independent
+            # code evidence separate from the exported-symbol count.
+            if old and new:
+                counts["paired_nvram_wrapper"] += 1
         if not stock_names or not site["target_symbols"]:
             counts["symbol_unavailable"] += 1
             continue

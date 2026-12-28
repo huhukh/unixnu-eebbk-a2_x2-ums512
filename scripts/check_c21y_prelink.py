@@ -697,3 +697,18 @@ for op in (0xb0ff9c33, 0x9a880133, 0x9a880928, 0x5100001f, 0x9a880132):
     assert not branching_saved([op,ret])
 assert not leaf([0xb0ff9c28,ret])
 print("PASS: saved register proof for address selection kept separate from relocation")
+
+def saved_indirect(kind, body, leaves=()):
+    raw = struct.pack("<4I", 0xd63f0100, 0xd63f0100, body, ret)
+    link = dict(module="test", pc=0x1000, op="blr", reg=8, evidence=kind,
+                source="computed", candidate_target=0x1008)
+    rec = dict(module="test", pc=0x1004, op="blr", source="callee_saved_path",
+               saved_path=dict(edges=[(0x1000,19,"blr")], stop="return_boundary", operations=[]))
+    return audit.verify_saved_paths([link,rec], [("test",0x1000,raw,[])], emit_prelink,leaves)
+
+assert saved_indirect("component",ret)["paired_blr_preserved"] == 1
+assert saved_indirect("component",0x52800013)["pending"] == 1
+assert saved_indirect("fallthrough",ret)["pending"] == 1
+assert saved_indirect("identical_leaf",ret)["pending"] == 1
+assert saved_indirect("identical_leaf",ret,{0x1008})["paired_blr_preserved"] == 1
+print("PASS: indirect register crossings require immutable target evidence")
