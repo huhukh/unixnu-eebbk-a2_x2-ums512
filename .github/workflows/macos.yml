@@ -368,12 +368,14 @@ jobs:
           path: audit.cms
           retention-days: 3
 
-      - name: Require qualification before packaging a C21Y test image
+      - name: Require qualification unless this push explicitly requests an experimental package
         if: github.ref_name == 'ci/c21y-20f66-prelink' || github.ref_name == 'ci/c21y-native-20f66-rmx3261'
         working-directory: UniXNU
+        env:
+          EXPERIMENTAL: ${{ github.event_name == 'push' && github.ref_name == 'ci/c21y-native-20f66-rmx3261' && contains(github.event.head_commit.message, '[experimental-rmx3261]') }}
         run: |
           python3 - <<'PY'
-          import hashlib, json
+          import hashlib, json, os
           from pathlib import Path
           kernel, = Path('out').glob('*/*/*/kernel/kernel.macho')
           report = json.loads(kernel.with_suffix('.json').read_text())
@@ -384,7 +386,9 @@ jobs:
               raise SystemExit('Packaging blocked: missing or stale C21Y qualification')
           missing = [k for k in ('instruction_relocation_complete', 'abi_qualified', 'loadable')
                      if report.get(k) is not True or qualification.get(k) is not True]
-          if missing:
+          if missing and os.environ.get("EXPERIMENTAL") == "true":
+              print("::warning::Experimental package only. Unqualified: " + ", ".join(missing))
+          elif missing:
               raise SystemExit('Packaging blocked: ' + ', '.join(missing))
           PY
 

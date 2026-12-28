@@ -1002,10 +1002,10 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
     def joined_receiver(blob, address, index, literals, sources):
         """Return all slot offsets only if each incoming path independently proves X0."""
         todo = [(index, blob[index:index+4], ())]
-        slots = set()
+        paths = []
         for _ in range(32):
             if not todo:
-                return sorted(slots) if slots else None
+                return paths or None
             end, suffix, history = todo.pop()
             if end in history or len(history) >= 6 or len(suffix) > 96:
                 return None
@@ -1017,7 +1017,8 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
             seq = blob[start:end] + suffix
             slot = receiver_slot(seq, len(seq)-4, 0, (), ())
             if slot is not None:
-                slots.add(slot)
+                paths.append(dict(slot=slot, block=address+start+slide,
+                                  joins=[address+i+slide for i in history]))
                 continue
             edges = sources.get(start, ())
             if (start < 4 or not edges or len(edges) > 12
@@ -1759,7 +1760,8 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                     site = object_sites[-1]
                     observed = receiver_slot(blob, index, address, incoming, literals)
                     if observed is None:
-                        offsets = joined_receiver(blob, address, index, literals, sources)
+                        routes = joined_receiver(blob, address, index, literals, sources)
+                        offsets = sorted({path["slot"] for path in routes or ()})
                         if offsets and site["slot_offset"] in offsets:
                             site["incoming_receiver_slots"] = offsets
                             if len(offsets) == 1:
@@ -1768,6 +1770,7 @@ def audit_call_boundaries(candidate, original, report, prelink, emit, ctor_slots
                             else:
                                 counts["receiver_join_mixed"] += 1
                                 site["receiver_path_dependent"] = True
+                                site["receiver_routes"] = routes
                     if observed is not None and observed != site["slot_offset"]:
                         raise ValueError(f"Receiver slot disagrees with backward trace at {pc + slide:#x}")
                     site["receiver_x0_verified"] = observed is not None or site.get("receiver_path_dependent", False)
@@ -2256,6 +2259,33 @@ def classify_saved_objects(report, tables):
 
 
 
+def local_text_names(data, image, targets):
+    """Look up defined local functions without adding them to the export table."""
+    tables = [at for cmd, at, size in image["commands"] if cmd == 2 and size == 24]
+    if len(tables) != 1:
+        return {}
+    sym, count, strings, size = struct.unpack_from("<4I", data, tables[0]+8)
+    if sym + 16*count > len(data) or strings + size > len(data):
+        raise ValueError("Invalid local symbol table bounds")
+    sections = [(seg, sec) for seg in image["segments"] for sec in seg["sections"]]
+    names = {}
+    for i in range(count):
+        off, kind, idx, _, va = struct.unpack_from("<IBBHQ", data, sym+16*i)
+        if va not in targets or kind not in (0x0e, 0x1e) or not 1 <= idx <= len(sections):
+            continue
+        seg, sec = sections[idx-1]
+        if (seg["initprot"] != 5 or sec["name"] != "__text" or
+                not sec["va"] <= va <= sec["va"] + sec["size"] - 4):
+            continue
+        end = data.find(b"\0", strings+off, strings+size)
+        if not 0 < off < size or end < 0:
+            continue
+        name = data[strings+off:end].decode()
+        if name.startswith("__ZN"):
+            names.setdefault(va, []).append(name)
+    return names
+
+
 def inspect_object_slots(candidate, original, report, prelink, emit):
     """Record nominal dispatch candidates without assuming an exact runtime type."""
     from bisect import bisect_right
@@ -2414,6 +2444,12 @@ def inspect_object_slots(candidate, original, report, prelink, emit):
         site["stock_slot"] = original_slot
         site["stock_target"] = stock_target
         stock_names = stock_exports.get(stock_target, [])
+        if not stock_names and nominal == "9IODTNVRAM":
+            local = local_text_names(original, stock, {stock_target}).get(stock_target, [])
+            if len(set(local)) == 1 and set(local).intersection(site["target_symbols"]):
+                stock_names = local
+                site["stock_symbol_source"] = "local_text"
+                counts["local_text_matches"] += 1
         site["stock_target_symbols"] = stock_names
         if not stock_names or not site["target_symbols"]:
             counts["symbol_unavailable"] += 1
